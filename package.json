@@ -1,0 +1,17 @@
+{
+  "name": "rashq-telegram-bot",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "check": "node --check index.js && node --check bot.js"
+  },
+  "dependencies": {
+    "pdfmake-rtl": "^2.1.2"
+  }
+}

@@ -1,1 +1,1 @@
-worker: python bot/main.py
+web: node bot.js

@@ -1,0 +1,11 @@
+.env
+node_modules/
+*.log
+*.tmp
+*.bak
+standalone-data.json
+standalone-data.json.*
+access-config.json
+new-users-channel.json
+south-payment-method.json
+.DS_Store

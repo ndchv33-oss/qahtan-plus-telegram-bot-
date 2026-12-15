@@ -1,3 +1,18 @@
-# Qahtan Plus Telegram Store Bot
+# Qahtan Plus Telegram Bot (Node.js)
 
-The bot source is in `bot/`. For setup and provider API details, see [`bot/README.md`](bot/README.md). The repository includes a free Render preview Blueprint using Telegram webhooks. Configure `BOT_TOKEN` and `ADMIN_IDS` as environment variables in Render; do not commit credentials or local database files.
+هذا المشروع يعمل بـ Node.js 20 أو أحدث. نقطة التشغيل هي `index.js`، وهي تشغّل `bot.js` مع وحدات الإدارة والمزوّدين المرفقة.
+
+## التشغيل محليًا
+
+1. أنشئ بوتًا من BotFather.
+2. انسخ `.env.example` إلى `.env` وضع `TELEGRAM_BOT_TOKEN` و`OWNER_ID`.
+3. ثبّت الحزم بـ `npm ci`.
+4. شغّل `npm start`.
+
+## Render
+
+إعداد `render.yaml` مضبوط على Node.js، والنشر التلقائي متوقف. أضف متغيرات البيئة السرية من لوحة الاستضافة عند الاستعداد للنشر.
+
+نسخة Render المجانية مؤقتة؛ ملفات قاعدة البيانات المحلية قد تُفقد عند إعادة التشغيل. استخدم تخزينًا دائمًا قبل تشغيل المتجر الفعلي.
+
+لا تضع توكن البوت أو مفاتيح المزوّدين في المحادثة أو داخل GitHub.
