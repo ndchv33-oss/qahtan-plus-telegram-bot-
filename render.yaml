@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: qahtan-plus-store-preview
+    runtime: python
+    region: frankfurt
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot/main.py
+    healthCheckPath: /
+    autoDeployTrigger: off
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: WEBHOOK_MODE
+        value: "true"
+      - key: STORE_TITLE
+        value: "Qahtan Plus Store"
