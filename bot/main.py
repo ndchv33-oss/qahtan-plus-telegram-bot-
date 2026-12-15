@@ -1,0 +1,792 @@
+"""Telegram digital store bot with manual catalog items and provider-backed orders."""
+
+import asyncio
+import hashlib
+import html
+import hmac
+import json
+import logging
+import os
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from dotenv import load_dotenv
+from provider_api import decrypt_secret, encrypt_secret, fetch_services, submit_order, validate_api_url
+
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+DB_PATH = Path(os.getenv("STORE_DB", BASE_DIR / "store.sqlite3"))
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
+SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "")
+CHANNEL_URL = os.getenv("CHANNEL_URL", "")
+GROUP_URL = os.getenv("GROUP_URL", "")
+STORE_TITLE = os.getenv("STORE_TITLE", "Qahtan Plus Store")
+
+logging.basicConfig(level=logging.INFO)
+dp = Dispatcher()
+
+TEXT = {
+    "ar": {
+        "welcome": "👋 أهلًا بك في <b>{store}</b>\n\nاختر من القائمة للمتابعة.",
+        "shop": "🛍 المتجر", "wallet": "💰 المحفظة", "orders": "📦 الطلبات", "profile": "👤 الملف الشخصي",
+        "refer": "🌟 الإحالات", "api": "🔗 API", "support": "💬 الدعم", "language": "🌐 اللغة",
+        "supplier": "🤝 كن مورّدًا", "back": "↩️ رجوع", "home": "🏠 القائمة الرئيسية", "categories": "🛍 اختر القسم:",
+        "empty": "لا توجد منتجات في هذا القسم حاليًا.", "product": "<b>{name}</b>\n\n{description}\n\n💵 السعر: <b>${price:.2f}</b>\n📦 المتوفر: <b>{stock}</b>",
+        "buy": "🛒 اطلب الآن", "share": "📤 مشاركة", "balance": "رصيدك الحالي: <b>${balance:.2f}</b>",
+        "topup": "➕ طلب شحن", "topup_ask": "أرسل مبلغ الشحن بالدولار (مثل 10). سيصل طلبك للمشرف للمراجعة.",
+        "topup_sent": "تم تسجيل طلب الشحن وإرساله للمراجعة.", "bad_amount": "أرسل مبلغًا صحيحًا أكبر من صفر.",
+        "orders_empty": "ليس لديك طلبات بعد.", "order_line": "#{id} · {name} · ${price:.2f} · {status}",
+        "pending": "قيد المراجعة", "processing": "قيد التنفيذ", "approved": "مكتمل", "cancelled": "ملغي", "buy_pending": "سُجّل طلبك #{id} للمراجعة. ستصلك رسالة عند تحديث حالته.",
+        "no_stock": "المنتج غير متوفر حاليًا.", "no_balance": "رصيدك غير كافٍ. اشحن المحفظة أولًا.",
+        "profile_text": "👤 <b>ملفك الشخصي</b>\nالاسم: {name}\nالمعرّف: <code>{uid}</code>\n💰 الرصيد: <b>${balance:.2f}</b>",
+        "ref_text": "شارك رابطك مع أصدقائك:\n<code>{link}</code>\n\nنظام المكافآت يحتاج ضبط نسبته من إعدادات البوت.",
+        "api_text": "🔗 واجهة API\nتُفعّل مفاتيح API من لوحة الإدارة بعد ربط المزود. لا ترسل مفاتيحك السرية في المحادثة.",
+        "support_text": "💬 للدعم، اكتب رسالتك هنا وسنحوّلها للمشرف.", "support_sent": "وصلت رسالتك للدعم.",
+        "supplier_text": "🤝 أرسل تفاصيل خدماتك أو منتجاتك، وسنحوّل طلبك لفريق المتجر.", "supplier_sent": "تم إرسال طلبك للمراجعة.",
+        "choose_lang": "اختر اللغة:", "lang_done": "تم تغيير اللغة.", "unknown": "ما فهمت طلبك. استخدم الأزرار في القائمة.",
+        "admin_only": "هذا الأمر للمشرفين فقط.", "admin_help": "أوامر الإدارة:\n/add_product قسم|الاسم|السعر|الكمية|الوصف\n/set_stock رقم_المنتج الكمية\n/set_price رقم_المنتج السعر\n/topup user_id المبلغ\n/set_markup نسبة_الربح\n/orders\n/order_status رقم_الطلب approved|cancelled",
+        "product_added": "أُضيف المنتج برقم {id}.", "stock_set": "تم تحديث الكمية.", "price_set": "تم تحديث السعر.", "topup_done": "تم شحن الرصيد.", "invalid": "تعذر تنفيذ الأمر. راجع الصيغة في /admin.",
+        "order_notice": "طلب جديد #{id} من المستخدم {uid}: {name} (${price:.2f})",
+        "topup_notice": "طلب شحن من المستخدم {uid}: ${amount:.2f}", "support_notice": "رسالة دعم من المستخدم {uid}:\n{text}",
+        "supplier_notice": "طلب مورّد من المستخدم {uid}:\n{text}", "user_notice": "تم تحديث طلبك #{id}: {status}",
+        "admin_panel": "⚙️ <b>لوحة الإدارة</b>\nنسبة الربح الحالية: <b>{markup:.1f}%</b>\nالمزوّدون: <b>{providers}</b>",
+        "providers": "🔌 المزوّدون", "add_provider": "➕ إضافة مزوّد", "markup": "💹 تعديل الربح", "sync": "🔄 جلب الخدمات",
+        "provider_empty": "ما أضفت مزوّدًا بعد.", "provider_name_ask": "أرسل اسم المزوّد.", "provider_url_ask": "أرسل رابط API العام بـ HTTPS. يقبل المسارات ومعاملات الرابط.",
+        "provider_token_ask": "أرسل توكن API. سأحذفه من المحادثة بعد استلامه وأحفظه مشفّرًا محليًا.", "provider_added": "تمت إضافة المزوّد. استخدم زر جلب الخدمات لمزامنة الكتالوج.",
+        "provider_url_error": "الرابط غير مقبول. استخدم رابط HTTPS عامًا، بدون بيانات دخول داخله.", "provider_syncing": "جارٍ جلب الخدمات من المزوّد…",
+        "provider_sync_done": "اكتملت المزامنة: {count} خدمة، منها {new} جديدة أو محدّثة. نسبة الربح {markup:.1f}%.",
+        "provider_error": "تعذر الاتصال بالمزوّد: {error}", "markup_ask": "أرسل نسبة الربح المئوية (مثال 20).",
+        "markup_done": "تم ضبط نسبة الربح على {markup:.1f}%.", "service_link_ask": "أرسل رابط الهدف كما هو. لا أقيّد نوع الرابط؛ يرسله البوت للمزوّد.",
+        "service_quantity_ask": "أرسل الكمية كرقم صحيح بين {min} و{max}.", "service_quantity_bad": "الكمية خارج الحد المسموح ({min}–{max}). أرسل كمية صحيحة.",
+        "service_field_ask": "أرسل قيمة الحقل من المزوّد: <b>{label}</b>",
+        "service_order_ok": "تم قبول طلبك لدى المزوّد. رقم طلبك #{id}، رقم المزوّد: <code>{remote_id}</code>.",
+        "service_order_fail": "لم يقبل المزوّد الطلب، ولم يُخصم رصيدك. السبب: {error}",
+    },
+    "en": {
+        "welcome": "👋 Welcome to <b>{store}</b>\n\nChoose an option to continue.",
+        "shop": "🛍 Shop", "wallet": "💰 Wallet", "orders": "📦 Orders", "profile": "👤 Profile",
+        "refer": "🌟 Refer & earn", "api": "🔗 API", "support": "💬 Support", "language": "🌐 Language",
+        "supplier": "🤝 Become a supplier", "back": "↩️ Back", "home": "🏠 Main menu", "categories": "🛍 Choose a category:",
+        "empty": "There are no products in this category yet.", "product": "<b>{name}</b>\n\n{description}\n\n💵 Price: <b>${price:.2f}</b>\n📦 In stock: <b>{stock}</b>",
+        "buy": "🛒 Order now", "share": "📤 Share", "balance": "Current balance: <b>${balance:.2f}</b>",
+        "topup": "➕ Request top up", "topup_ask": "Send the top-up amount in USD (e.g. 10). An admin will review it.",
+        "topup_sent": "Your top-up request was sent for review.", "bad_amount": "Enter a valid amount greater than zero.",
+        "orders_empty": "You have no orders yet.", "order_line": "#{id} · {name} · ${price:.2f} · {status}",
+        "pending": "Pending review", "processing": "Processing", "approved": "Complete", "cancelled": "Cancelled", "buy_pending": "Order #{id} was submitted for review. We will message you when it is updated.",
+        "no_stock": "This product is currently out of stock.", "no_balance": "Insufficient balance. Top up your wallet first.",
+        "profile_text": "👤 <b>Your profile</b>\nName: {name}\nID: <code>{uid}</code>\n💰 Balance: <b>${balance:.2f}</b>",
+        "ref_text": "Share your link with friends:\n<code>{link}</code>\n\nReferral rewards need to be configured by the store admin.",
+        "api_text": "🔗 API access\nAPI keys can be enabled by the admin after a provider is connected. Never send secret keys in chat.",
+        "support_text": "💬 Send your support message here and we will forward it to the admin.", "support_sent": "Your message was sent to support.",
+        "supplier_text": "🤝 Send details about your products or services and we will forward your supplier request.", "supplier_sent": "Your request was sent for review.",
+        "choose_lang": "Choose a language:", "lang_done": "Language updated.", "unknown": "I didn't understand. Please use the menu buttons.",
+        "admin_only": "This command is for admins only.", "admin_help": "Admin commands:\n/add_product category|name|price|stock|description\n/set_stock product_id quantity\n/set_price product_id price\n/topup user_id amount\n/set_markup markup_percent\n/orders\n/order_status order_id approved|cancelled",
+        "product_added": "Product added with ID {id}.", "stock_set": "Stock updated.", "price_set": "Price updated.", "topup_done": "Balance topped up.", "invalid": "Command failed. Check the format with /admin.",
+        "order_notice": "New order #{id} from user {uid}: {name} (${price:.2f})",
+        "topup_notice": "Top-up request from user {uid}: ${amount:.2f}", "support_notice": "Support message from user {uid}:\n{text}",
+        "supplier_notice": "Supplier request from user {uid}:\n{text}", "user_notice": "Your order #{id} was updated: {status}",
+        "admin_panel": "⚙️ <b>Admin panel</b>\nCurrent markup: <b>{markup:.1f}%</b>\nProviders: <b>{providers}</b>",
+        "providers": "🔌 Providers", "add_provider": "➕ Add provider", "markup": "💹 Set markup", "sync": "🔄 Sync services",
+        "provider_empty": "No providers added yet.", "provider_name_ask": "Send the provider name.", "provider_url_ask": "Send a public HTTPS API URL. Paths and query parameters are supported.",
+        "provider_token_ask": "Send the provider API token. I will delete this message after receiving it and store it encrypted locally.", "provider_added": "Provider added. Use the sync button to import its catalog.",
+        "provider_url_error": "URL rejected. Use a public HTTPS URL without embedded credentials.", "provider_syncing": "Fetching services from the provider…",
+        "provider_sync_done": "Sync complete: {count} services, {new} new or updated. Markup {markup:.1f}%.",
+        "provider_error": "Could not contact provider: {error}", "markup_ask": "Send markup percentage (for example, 20).",
+        "markup_done": "Markup set to {markup:.1f}%.", "service_link_ask": "Send the target link as provided. I do not restrict its format; it is sent to the provider.",
+        "service_quantity_ask": "Send an integer quantity between {min} and {max}.", "service_quantity_bad": "Quantity is outside the allowed range ({min}–{max}). Send a valid quantity.",
+        "service_field_ask": "Enter the provider field: <b>{label}</b>",
+        "service_order_ok": "The provider accepted your order. Order #{id}; provider order ID: <code>{remote_id}</code>.",
+        "service_order_fail": "The provider did not accept the order. Your balance was not charged. Reason: {error}",
+    },
+}
+
+
+def db():
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def init_db():
+    with db() as con:
+        con.executescript("""
+            CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, lang TEXT NOT NULL DEFAULT 'ar', balance REAL NOT NULL DEFAULT 0, referrer INTEGER, awaiting TEXT, awaiting_product_id INTEGER, awaiting_link TEXT, awaiting_data TEXT, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS categories (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, emoji TEXT NOT NULL DEFAULT '✨');
+            CREATE TABLE IF NOT EXISTS providers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, api_url TEXT NOT NULL, encrypted_token TEXT NOT NULL, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS products (id INTEGER PRIMARY KEY AUTOINCREMENT, category_id INTEGER NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', price REAL NOT NULL, stock INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, provider_id INTEGER, remote_service_id TEXT, provider_rate REAL, min_quantity INTEGER, max_quantity INTEGER, provider_sort INTEGER, provider_service_json TEXT, FOREIGN KEY(category_id) REFERENCES categories(id), FOREIGN KEY(provider_id) REFERENCES providers(id));
+            CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, product_id INTEGER NOT NULL, price REAL NOT NULL, status TEXT NOT NULL DEFAULT 'pending', quantity INTEGER NOT NULL DEFAULT 1, target_link TEXT, provider_order_id TEXT, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS requests (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, kind TEXT NOT NULL, amount REAL, body TEXT, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL);
+        """)
+        user_cols = {r["name"] for r in con.execute("PRAGMA table_info(users)")}
+        if "awaiting" not in user_cols:
+            con.execute("ALTER TABLE users ADD COLUMN awaiting TEXT")
+        for col, typ in (("awaiting_product_id", "INTEGER"), ("awaiting_link", "TEXT"), ("awaiting_data", "TEXT")):
+            if col not in user_cols: con.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
+        product_cols = {r["name"] for r in con.execute("PRAGMA table_info(products)")}
+        for col, typ in (("provider_id", "INTEGER"), ("remote_service_id", "TEXT"), ("provider_rate", "REAL"), ("min_quantity", "INTEGER"), ("max_quantity", "INTEGER"), ("provider_sort", "INTEGER"), ("provider_service_json", "TEXT")):
+            if col not in product_cols: con.execute(f"ALTER TABLE products ADD COLUMN {col} {typ}")
+        con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_products_provider_service ON products(provider_id,remote_service_id)")
+        order_cols = {r["name"] for r in con.execute("PRAGMA table_info(orders)")}
+        for col, typ in (("quantity", "INTEGER NOT NULL DEFAULT 1"), ("target_link", "TEXT"), ("provider_order_id", "TEXT")):
+            if col not in order_cols: con.execute(f"ALTER TABLE orders ADD COLUMN {col} {typ}")
+        con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('markup_percent','20')")
+        if not con.execute("SELECT 1 FROM categories LIMIT 1").fetchone():
+            categories = [("ChatGPT", "🤖"), ("Design & video", "🎨"), ("Productivity", "⚡"), ("Education", "🎓"), ("Email & tools", "✉️")]
+            con.executemany("INSERT INTO categories(name,emoji) VALUES(?,?)", categories)
+            cats = {r["name"]: r["id"] for r in con.execute("SELECT id,name FROM categories")}
+            sample = [
+                (cats["ChatGPT"], "ChatGPT Plus · 1 month", "Digital subscription. Delivery is confirmed by the store admin.", 17.99, 8),
+                (cats["ChatGPT"], "ChatGPT Go · 1 month", "Digital subscription. Delivery is confirmed by the store admin.", 5.00, 12),
+                (cats["ChatGPT"], "Codex verification service", "Digital service. Availability is confirmed before fulfillment.", 0.60, 15),
+                (cats["Design & video"], "Canva Pro · 1 month", "Digital subscription. Delivery is confirmed by the store admin.", 4.50, 6),
+                (cats["Design & video"], "CapCut Pro · 1 month", "Digital subscription. Delivery is confirmed by the store admin.", 3.50, 5),
+                (cats["Productivity"], "Office 365 Family · 1 year", "Digital subscription. Delivery is confirmed by the store admin.", 12.00, 4),
+                (cats["Education"], "Learning tools bundle", "Digital service. Availability is confirmed before fulfillment.", 7.00, 3),
+                (cats["Email & tools"], "Email setup service", "Digital service. Details are confirmed before fulfillment.", 2.00, 10),
+            ]
+            con.executemany("INSERT INTO products(category_id,name,description,price,stock) VALUES(?,?,?,?,?)", sample)
+
+
+def get_user(uid: int):
+    with db() as con:
+        return con.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+
+
+def ensure_user(user, referrer=None):
+    with db() as con:
+        row = con.execute("SELECT * FROM users WHERE id=?", (user.id,)).fetchone()
+        if row:
+            con.execute("UPDATE users SET name=? WHERE id=?", (user.full_name, user.id))
+        else:
+            ref = referrer if referrer and referrer != user.id and con.execute("SELECT 1 FROM users WHERE id=?", (referrer,)).fetchone() else None
+            con.execute("INSERT INTO users(id,name,referrer,created_at) VALUES(?,?,?,?)", (user.id, user.full_name, ref, datetime.now(timezone.utc).isoformat()))
+        return con.execute("SELECT * FROM users WHERE id=?", (user.id,)).fetchone()
+
+
+def tr(uid, key, **values):
+    user = get_user(uid)
+    lang = user["lang"] if user else "ar"
+    return TEXT.get(lang, TEXT["ar"])[key].format(**values)
+
+
+def btn(text, data=None, url=None):
+    return InlineKeyboardButton(text=text, callback_data=data, url=url)
+
+
+def menu_keyboard(uid):
+    rows = [
+        [btn(tr(uid, "shop"), "shop"), btn(tr(uid, "wallet"), "wallet")],
+        [btn(tr(uid, "orders"), "orders"), btn(tr(uid, "profile"), "profile")],
+        [btn(tr(uid, "refer"), "refer"), btn(tr(uid, "api"), "api")],
+        [btn(tr(uid, "support"), "support"), btn(tr(uid, "language"), "language")],
+        [btn(tr(uid, "supplier"), "supplier")],
+    ]
+    if uid in ADMIN_IDS: rows.append([btn("⚙️ لوحة الإدارة", "admin:home")])
+    links = []
+    if CHANNEL_URL: links.append(btn("📣 Channel", url=CHANNEL_URL))
+    if GROUP_URL: links.append(btn("👥 Group", url=GROUP_URL))
+    if links: rows.append(links)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def home_markup(uid):
+    rows = [[btn(tr(uid, "home"), "home")]]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def category_markup(uid):
+    with db() as con: categories = con.execute("SELECT * FROM categories ORDER BY id").fetchall()
+    rows = [[btn(f"{c['emoji']} {c['name']}", f"cat:{c['id']}")] for c in categories]
+    rows.append([btn(tr(uid, "back"), "home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def markup_percent():
+    with db() as con:
+        row = con.execute("SELECT value FROM settings WHERE key='markup_percent'").fetchone()
+        return float(row["value"]) if row else 20.0
+
+
+def admin_markup():
+    with db() as con:
+        count = con.execute("SELECT COUNT(*) AS n FROM providers").fetchone()["n"]
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [btn("🔌 المزوّدون", "admin:providers")],
+        [btn("💹 ضبط نسبة الربح", "admin:markup")],
+        [btn("↩️ القائمة الرئيسية", "home")],
+    ])
+
+
+def provider_list_markup(uid):
+    with db() as con: providers = con.execute("SELECT * FROM providers ORDER BY id").fetchall()
+    rows = [[btn(f"{p['name']} · #{p['id']}", f"provider:{p['id']}")] for p in providers]
+    rows.append([btn(tr(uid, "add_provider"), "provider:add")])
+    rows.append([btn(tr(uid, "back"), "admin:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows), providers
+
+
+def provider_detail_markup(uid, pid):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [btn(tr(uid, "sync"), f"provider:sync:{pid}")],
+        [btn(tr(uid, "back"), "admin:providers")],
+    ])
+
+
+def products_markup(uid, cid):
+    with db() as con: products = con.execute("SELECT * FROM products WHERE category_id=? AND active=1 ORDER BY COALESCE(provider_sort,id),id", (cid,)).fetchall()
+    rows = []
+    for p in products:
+        price_label = f"${p['price']:.4f}/1k" if p["provider_id"] else f"${p['price']:.2f}"
+        stock_label = "∞" if p["provider_id"] else str(p["stock"])
+        rows.append([btn(f"{p['name']} · {price_label} · 📦 {stock_label}", f"product:{p['id']}")])
+    rows.append([btn(tr(uid, "back"), "shop")])
+    return InlineKeyboardMarkup(inline_keyboard=rows), products
+
+
+async def send_home(message: Message, user, referrer=None):
+    row = ensure_user(user, referrer)
+    if not row["lang"]:
+        with db() as con: con.execute("UPDATE users SET lang='ar' WHERE id=?", (user.id,))
+    links = []
+    if SUPPORT_USERNAME: links.append(f"💬 Support: @{html.escape(SUPPORT_USERNAME.lstrip('@'))}")
+    intro = tr(user.id, "welcome", store=html.escape(STORE_TITLE))
+    if links: intro += "\n\n" + "\n".join(links)
+    await message.answer(intro, reply_markup=menu_keyboard(user.id))
+
+
+@dp.message(CommandStart())
+async def start(message: Message):
+    referrer = None
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1 and parts[1].startswith("ref_"):
+        try: referrer = int(parts[1][4:])
+        except ValueError: pass
+    await send_home(message, message.from_user, referrer)
+
+
+@dp.message(Command("admin"))
+async def admin_help(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        await message.answer(tr(message.from_user.id, "admin_only")); return
+    await message.answer(tr(message.from_user.id, "admin_panel", markup=markup_percent(), providers=provider_count()), reply_markup=admin_markup())
+
+
+def provider_count():
+    with db() as con: return con.execute("SELECT COUNT(*) AS n FROM providers").fetchone()["n"]
+
+
+def provider_custom_fields(product):
+    try: service = json.loads(product["provider_service_json"] or "{}")
+    except (TypeError, json.JSONDecodeError): return []
+    raw = service.get("fields", service.get("parameters", []))
+    if isinstance(raw, dict): raw = [{"name": key, "label": value.get("label", key) if isinstance(value, dict) else key} for key, value in raw.items()]
+    if isinstance(raw, str): raw = [part.strip() for part in raw.split(",") if part.strip()]
+    if not isinstance(raw, list): return []
+    fields = []
+    for item in raw[:20]:
+        if isinstance(item, str): key, label = item.strip(), item.strip()
+        elif isinstance(item, dict):
+            key = str(item.get("key") or item.get("name") or item.get("id") or "").strip()
+            label = str(item.get("label") or item.get("title") or key).strip()
+        else: continue
+        if key and key.lower() not in {"key", "action", "service", "link", "quantity"}:
+            fields.append({"key": key, "label": label[:80]})
+    return fields
+
+
+def admin_callback(callback):
+    return callback.from_user.id in ADMIN_IDS
+
+
+@dp.callback_query(F.data == "admin:home")
+async def admin_home(callback: CallbackQuery):
+    if not admin_callback(callback):
+        await callback.answer(tr(callback.from_user.id, "admin_only"), show_alert=True); return
+    await callback.message.edit_text(tr(callback.from_user.id, "admin_panel", markup=markup_percent(), providers=provider_count()), reply_markup=admin_markup())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin:providers")
+async def admin_providers(callback: CallbackQuery):
+    if not admin_callback(callback):
+        await callback.answer(tr(callback.from_user.id, "admin_only"), show_alert=True); return
+    markup, providers = provider_list_markup(callback.from_user.id)
+    await callback.message.edit_text(tr(callback.from_user.id, "providers") if providers else tr(callback.from_user.id, "provider_empty"), reply_markup=markup)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "provider:add")
+async def provider_add_start(callback: CallbackQuery):
+    if not admin_callback(callback):
+        await callback.answer(tr(callback.from_user.id, "admin_only"), show_alert=True); return
+    with db() as con:
+        con.execute("UPDATE users SET awaiting='provider_name',awaiting_product_id=NULL,awaiting_link=NULL WHERE id=?", (callback.from_user.id,))
+    await callback.message.answer(tr(callback.from_user.id, "provider_name_ask")); await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("provider:"))
+async def provider_actions(callback: CallbackQuery, bot: Bot):
+    if not admin_callback(callback):
+        await callback.answer(tr(callback.from_user.id, "admin_only"), show_alert=True); return
+    parts = callback.data.split(":")
+    if len(parts) == 2:
+        pid = int(parts[1])
+        with db() as con: p = con.execute("SELECT * FROM providers WHERE id=?", (pid,)).fetchone()
+        if not p:
+            await callback.answer("Provider not found", show_alert=True); return
+        with db() as con: service_count = con.execute("SELECT COUNT(*) AS n FROM products WHERE provider_id=?", (pid,)).fetchone()["n"]
+        await callback.message.edit_text(f"🔌 <b>{html.escape(p['name'])}</b>\nServices: {service_count}\nAPI key: saved encrypted", reply_markup=provider_detail_markup(callback.from_user.id, pid))
+        await callback.answer(); return
+    if len(parts) == 3 and parts[1] == "sync":
+        pid = int(parts[2])
+        with db() as con: p = con.execute("SELECT * FROM providers WHERE id=?", (pid,)).fetchone()
+        if not p:
+            await callback.answer("Provider not found", show_alert=True); return
+        await callback.message.edit_text(tr(callback.from_user.id, "provider_syncing"), reply_markup=provider_detail_markup(callback.from_user.id, pid))
+        try:
+            key = decrypt_secret(p["encrypted_token"])
+            services = await asyncio.to_thread(fetch_services, p["api_url"], key)
+            imported = 0
+            markup = markup_percent()
+            with db() as con:
+                for sort_order, item in enumerate(services):
+                    remote_id = item.get("service", item.get("id"))
+                    name = item.get("name")
+                    try: rate = float(item.get("rate", item.get("price")))
+                    except (TypeError, ValueError): continue
+                    if remote_id is None or not name or rate < 0: continue
+                    cat_name = str(item.get("category") or p["name"])[:80]
+                    con.execute("INSERT OR IGNORE INTO categories(name,emoji) VALUES(?, '🔹')", (cat_name,))
+                    cat_id = con.execute("SELECT id FROM categories WHERE name=?", (cat_name,)).fetchone()["id"]
+                    try: min_q = max(1, int(item.get("min", 1)))
+                    except (TypeError, ValueError): min_q = 1
+                    try: max_q = max(min_q, int(item.get("max", 1000000)))
+                    except (TypeError, ValueError): max_q = 1000000
+                    sell_rate = rate * (1 + markup / 100)
+                    details = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+                    description = f"Provider: {p['name']} · {item.get('type', 'service')} · ${sell_rate:.4f} per 1,000 · min {min_q}, max {max_q}"
+                    con.execute("""INSERT INTO products(category_id,name,description,price,stock,provider_id,remote_service_id,provider_rate,min_quantity,max_quantity,provider_sort,provider_service_json)
+                        VALUES(?,?,?,?,999999,?,?,?,?,?,?,?)
+                        ON CONFLICT(provider_id,remote_service_id) DO UPDATE SET category_id=excluded.category_id,name=excluded.name,description=excluded.description,price=excluded.price,provider_rate=excluded.provider_rate,min_quantity=excluded.min_quantity,max_quantity=excluded.max_quantity,provider_sort=excluded.provider_sort,provider_service_json=excluded.provider_service_json,active=1""",
+                        (cat_id, str(name)[:160], description, sell_rate, pid, str(remote_id), rate, min_q, max_q, sort_order, details))
+                    imported += 1
+            await callback.message.edit_text(tr(callback.from_user.id, "provider_sync_done", count=imported, new=imported, markup=markup), reply_markup=provider_detail_markup(callback.from_user.id, pid))
+        except Exception as exc:
+            logging.exception("Provider sync failed")
+            await callback.message.edit_text(tr(callback.from_user.id, "provider_error", error=html.escape(str(exc)[:240])), reply_markup=provider_detail_markup(callback.from_user.id, pid))
+        await callback.answer(); return
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin:markup")
+async def admin_markup_start(callback: CallbackQuery):
+    if not admin_callback(callback):
+        await callback.answer(tr(callback.from_user.id, "admin_only"), show_alert=True); return
+    with db() as con: con.execute("UPDATE users SET awaiting='markup' WHERE id=?", (callback.from_user.id,))
+    await callback.message.answer(tr(callback.from_user.id, "markup_ask")); await callback.answer()
+
+
+@dp.callback_query(F.data == "home")
+async def home(callback: CallbackQuery):
+    ensure_user(callback.from_user)
+    await callback.message.edit_text(tr(callback.from_user.id, "welcome", store=html.escape(STORE_TITLE)), reply_markup=menu_keyboard(callback.from_user.id))
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "shop")
+async def shop(callback: CallbackQuery):
+    await callback.message.edit_text(tr(callback.from_user.id, "categories"), reply_markup=category_markup(callback.from_user.id)); await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("cat:"))
+async def category(callback: CallbackQuery):
+    cid = int(callback.data.split(":", 1)[1])
+    markup, products = products_markup(callback.from_user.id, cid)
+    text = tr(callback.from_user.id, "categories") if products else tr(callback.from_user.id, "empty")
+    await callback.message.edit_text(text, reply_markup=markup); await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("product:"))
+async def product(callback: CallbackQuery):
+    pid = int(callback.data.split(":", 1)[1])
+    with db() as con: p = con.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+    if not p:
+        await callback.answer("Unavailable", show_alert=True); return
+    markup = InlineKeyboardMarkup(inline_keyboard=[[btn(tr(callback.from_user.id, "buy"), f"buy:{pid}")], [btn(tr(callback.from_user.id, "back"), f"cat:{p['category_id']}")]])
+    if p["provider_id"]:
+        min_q = p["min_quantity"] or 1; max_q = p["max_quantity"] or 1000000
+        body = f"<b>{html.escape(p['name'])}</b>\n\n{html.escape(p['description'])}\n\n💵 ${p['price']:.4f} / 1,000\n📦 Quantity: {min_q}–{max_q}"
+    else:
+        body = tr(callback.from_user.id, "product", name=html.escape(p["name"]), description=html.escape(p["description"]), price=p["price"], stock=p["stock"])
+    await callback.message.edit_text(body, reply_markup=markup)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("buy:"))
+async def buy(callback: CallbackQuery, bot: Bot):
+    pid = int(callback.data.split(":", 1)[1]); uid = callback.from_user.id
+    with db() as con:
+        p = con.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+        if p and p["provider_id"]:
+            con.execute("UPDATE users SET awaiting='order_link',awaiting_product_id=?,awaiting_link=NULL WHERE id=?", (pid, uid))
+            link_prompt = tr(uid, "service_link_ask")
+            await callback.message.answer(link_prompt)
+            await callback.answer()
+            return
+        u = con.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        if not p:
+            await callback.answer(tr(uid, "no_stock"), show_alert=True); return
+        if not u or u["balance"] < p["price"]:
+            await callback.answer(tr(uid, "no_balance"), show_alert=True); return
+        reserved = con.execute("UPDATE products SET stock=stock-1 WHERE id=? AND stock>0", (pid,))
+        if reserved.rowcount == 0:
+            await callback.answer(tr(uid, "no_stock"), show_alert=True); return
+        con.execute("UPDATE users SET balance=balance-? WHERE id=?", (p["price"], uid))
+        cur = con.execute("INSERT INTO orders(user_id,product_id,price,status,created_at) VALUES(?,?,?,'pending',?)", (uid, pid, p["price"], datetime.now(timezone.utc).isoformat()))
+        order_id = cur.lastrowid
+    await callback.message.edit_text(tr(uid, "buy_pending", id=order_id), reply_markup=home_markup(uid))
+    for admin in ADMIN_IDS:
+        try: await bot.send_message(admin, tr(uid, "order_notice", id=order_id, uid=uid, name=html.escape(p["name"]), price=p["price"]))
+        except Exception: logging.exception("Could not notify admin %s", admin)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "wallet")
+async def wallet(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[btn(tr(user["id"], "topup"), "topup")], [btn(tr(user["id"], "back"), "home")]])
+    await callback.message.edit_text(tr(user["id"], "balance", balance=user["balance"]), reply_markup=kb); await callback.answer()
+
+
+@dp.callback_query(F.data == "topup")
+async def topup(callback: CallbackQuery):
+    with db() as con: con.execute("UPDATE users SET awaiting='topup' WHERE id=?", (callback.from_user.id,))
+    await callback.message.answer(tr(callback.from_user.id, "topup_ask")); await callback.answer()
+
+
+@dp.callback_query(F.data == "orders")
+async def orders(callback: CallbackQuery):
+    uid = callback.from_user.id
+    with db() as con:
+        rows = con.execute("SELECT o.id,o.price,o.status,p.name FROM orders o JOIN products p ON p.id=o.product_id WHERE o.user_id=? ORDER BY o.id DESC LIMIT 10", (uid,)).fetchall()
+    if not rows: body = tr(uid, "orders_empty")
+    else:
+        body = "\n".join(tr(uid, "order_line", id=r["id"], name=html.escape(r["name"]), price=r["price"], status=tr(uid, r["status"] if r["status"] in ("pending", "processing", "approved", "cancelled") else "pending")) for r in rows)
+    await callback.message.edit_text(body, reply_markup=home_markup(uid)); await callback.answer()
+
+
+@dp.callback_query(F.data == "profile")
+async def profile(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    await callback.message.edit_text(tr(user["id"], "profile_text", name=html.escape(user["name"]), uid=user["id"], balance=user["balance"]), reply_markup=home_markup(user["id"])); await callback.answer()
+
+
+@dp.callback_query(F.data == "refer")
+async def refer(callback: CallbackQuery, bot: Bot):
+    me = await bot.get_me(); link = f"https://t.me/{me.username}?start=ref_{callback.from_user.id}"
+    await callback.message.edit_text(tr(callback.from_user.id, "ref_text", link=html.escape(link)), reply_markup=home_markup(callback.from_user.id)); await callback.answer()
+
+
+@dp.callback_query(F.data == "api")
+async def api(callback: CallbackQuery):
+    await callback.message.edit_text(tr(callback.from_user.id, "api_text"), reply_markup=home_markup(callback.from_user.id)); await callback.answer()
+
+
+@dp.callback_query(F.data == "language")
+async def language(callback: CallbackQuery):
+    kb = InlineKeyboardMarkup(inline_keyboard=[[btn("العربية 🇾🇪", "lang:ar"), btn("English 🇬🇧", "lang:en")], [btn(tr(callback.from_user.id, "back"), "home")]])
+    await callback.message.edit_text(tr(callback.from_user.id, "choose_lang"), reply_markup=kb); await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("lang:"))
+async def set_language(callback: CallbackQuery):
+    lang = callback.data.split(":")[1]
+    if lang in TEXT:
+        with db() as con: con.execute("UPDATE users SET lang=? WHERE id=?", (lang, callback.from_user.id))
+    await callback.message.edit_text(tr(callback.from_user.id, "lang_done"), reply_markup=home_markup(callback.from_user.id)); await callback.answer()
+
+
+@dp.callback_query(F.data == "support")
+async def support(callback: CallbackQuery):
+    with db() as con: con.execute("UPDATE users SET awaiting='support' WHERE id=?", (callback.from_user.id,))
+    await callback.message.answer(tr(callback.from_user.id, "support_text")); await callback.answer()
+
+
+@dp.callback_query(F.data == "supplier")
+async def supplier(callback: CallbackQuery):
+    with db() as con: con.execute("UPDATE users SET awaiting='supplier' WHERE id=?", (callback.from_user.id,))
+    await callback.message.answer(tr(callback.from_user.id, "supplier_text")); await callback.answer()
+
+
+async def handle_admin_command(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        await message.answer(tr(message.from_user.id, "admin_only")); return
+    args = (message.text or "").split(maxsplit=1)
+    command = args[0].split("@")[0]
+    try:
+        if command == "/add_product":
+            parts = args[1].split("|", 4)
+            if len(parts) != 5: raise ValueError
+            catname, name, price, stock, desc = (x.strip() for x in parts)
+            with db() as con:
+                cat = con.execute("SELECT id FROM categories WHERE name=? COLLATE NOCASE", (catname,)).fetchone()
+                if not cat:
+                    cur = con.execute("INSERT INTO categories(name,emoji) VALUES(?, '✨')", (catname,)); cid = cur.lastrowid
+                else: cid = cat["id"]
+                cur = con.execute("INSERT INTO products(category_id,name,description,price,stock) VALUES(?,?,?,?,?)", (cid, name, desc, float(price), int(stock))); pid = cur.lastrowid
+            await message.answer(tr(message.from_user.id, "product_added", id=pid))
+        elif command in ("/set_stock", "/set_price"):
+            pid, value = args[1].split()
+            col, val = ("stock", int(value)) if command == "/set_stock" else ("price", float(value))
+            with db() as con: con.execute(f"UPDATE products SET {col}=? WHERE id=?", (val, int(pid)))
+            await message.answer(tr(message.from_user.id, "stock_set" if col == "stock" else "price_set"))
+        elif command == "/topup":
+            uid, amount = args[1].split(); amount = float(amount)
+            if amount <= 0: raise ValueError
+            with db() as con: con.execute("UPDATE users SET balance=balance+? WHERE id=?", (amount, int(uid)))
+            await message.answer(tr(message.from_user.id, "topup_done"))
+            await message.bot.send_message(int(uid), tr(int(uid), "balance", balance=get_user(int(uid))["balance"]))
+        elif command == "/set_markup":
+            value = float(args[1])
+            if not 0 <= value <= 500: raise ValueError
+            with db() as con:
+                con.execute("INSERT INTO settings(key,value) VALUES('markup_percent',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(value),))
+                con.execute("UPDATE products SET price=provider_rate*(1+?/100.0) WHERE provider_id IS NOT NULL", (value,))
+            await message.answer(tr(message.from_user.id, "markup_done", markup=value))
+        elif command == "/orders":
+            with db() as con: rows = con.execute("SELECT id,user_id,price,status FROM orders WHERE status='pending' ORDER BY id LIMIT 20").fetchall()
+            await message.answer("\n".join(f"#{r['id']} · user {r['user_id']} · ${r['price']:.2f} · {r['status']}" for r in rows) or "No pending orders.")
+        elif command == "/order_status":
+            order_id, status = args[1].split()
+            if status not in ("approved", "cancelled"): raise ValueError
+            with db() as con:
+                order = con.execute("SELECT * FROM orders WHERE id=?", (int(order_id),)).fetchone()
+                if not order or order["status"] != "pending": raise ValueError
+                con.execute("UPDATE orders SET status=? WHERE id=?", (status, int(order_id)))
+                if status == "cancelled":
+                    con.execute("UPDATE users SET balance=balance+? WHERE id=?", (order["price"], order["user_id"]))
+                    con.execute("UPDATE products SET stock=stock+1 WHERE id=?", (order["product_id"],))
+            await message.answer("Order updated.")
+            await message.bot.send_message(order["user_id"], tr(order["user_id"], "user_notice", id=order_id, status=tr(order["user_id"], status)))
+        else: raise ValueError
+    except (ValueError, IndexError, TypeError):
+        await message.answer(tr(message.from_user.id, "invalid"))
+
+
+@dp.message(F.text.startswith(("/add_product", "/set_stock", "/set_price", "/topup", "/set_markup", "/orders", "/order_status")))
+async def admin_commands(message: Message):
+    await handle_admin_command(message)
+
+
+async def submit_provider_order(message: Message, bot: Bot, user, product, quantity: int, extra_fields=None):
+    uid = message.from_user.id
+    cost = round(product["price"] * quantity / 1000, 2)
+    if cost <= 0: cost = 0.01
+    link = user["awaiting_link"] or ""
+    now = datetime.now(timezone.utc).isoformat()
+    with db() as con:
+        charged = con.execute("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", (cost, uid, cost))
+        if charged.rowcount == 0:
+            con.execute("UPDATE users SET awaiting=NULL,awaiting_product_id=NULL,awaiting_link=NULL,awaiting_data=NULL WHERE id=?", (uid,))
+            await message.answer(tr(uid, "no_balance")); return
+        cur = con.execute("INSERT INTO orders(user_id,product_id,price,status,quantity,target_link,created_at) VALUES(?,?,?,'pending',?,?,?)", (uid, product["id"], cost, quantity, link, now))
+        order_id = cur.lastrowid
+        con.execute("UPDATE users SET awaiting=NULL,awaiting_product_id=NULL,awaiting_link=NULL,awaiting_data=NULL WHERE id=?", (uid,))
+        provider = con.execute("SELECT * FROM providers WHERE id=?", (product["provider_id"],)).fetchone()
+    try:
+        token = decrypt_secret(provider["encrypted_token"])
+        remote_id = await asyncio.to_thread(submit_order, provider["api_url"], token, product["remote_service_id"], link, quantity, extra_fields)
+        with db() as con: con.execute("UPDATE orders SET status='processing',provider_order_id=? WHERE id=?", (remote_id, order_id))
+        await message.answer(tr(uid, "service_order_ok", id=order_id, remote_id=html.escape(remote_id)), reply_markup=home_markup(uid))
+        for admin in ADMIN_IDS:
+            try: await bot.send_message(admin, f"Provider order #{order_id} accepted · user {uid} · remote ID {html.escape(remote_id)} · ${cost:.2f}")
+            except Exception: logging.exception("Could not notify admin %s", admin)
+    except Exception as exc:
+        logging.exception("Provider order failed")
+        with db() as con:
+            con.execute("UPDATE orders SET status='cancelled' WHERE id=?", (order_id,))
+            con.execute("UPDATE users SET balance=balance+? WHERE id=?", (cost, uid))
+        await message.answer(tr(uid, "service_order_fail", error=html.escape(str(exc)[:220])), reply_markup=home_markup(uid))
+
+
+@dp.message(F.text)
+async def incoming_text(message: Message, bot: Bot):
+    uid = message.from_user.id
+    ensure_user(message.from_user)
+    text = message.text.strip()
+    user = get_user(uid)
+    mode = user["awaiting"]
+    if mode in ("provider_name", "provider_url", "provider_token", "markup") and uid not in ADMIN_IDS:
+        with db() as con: con.execute("UPDATE users SET awaiting=NULL,awaiting_data=NULL WHERE id=?", (uid,))
+        await message.answer(tr(uid, "unknown")); return
+    if mode == "provider_name":
+        if not text or len(text) > 100:
+            await message.answer(tr(uid, "provider_name_ask")); return
+        with db() as con: con.execute("UPDATE users SET awaiting='provider_url',awaiting_data=? WHERE id=?", (json.dumps({"name": text}, ensure_ascii=False), uid))
+        await message.answer(tr(uid, "provider_url_ask")); return
+    if mode == "provider_url":
+        try: api_url = await asyncio.to_thread(validate_api_url, text)
+        except Exception:
+            await message.answer(tr(uid, "provider_url_error")); return
+        details = json.loads(user["awaiting_data"] or "{}")
+        details["api_url"] = api_url
+        with db() as con: con.execute("UPDATE users SET awaiting='provider_token',awaiting_data=? WHERE id=?", (json.dumps(details, ensure_ascii=False), uid))
+        await message.answer(tr(uid, "provider_token_ask")); return
+    if mode == "provider_token":
+        try:
+            details = json.loads(user["awaiting_data"] or "{}")
+            encrypted = encrypt_secret(text)
+            if not details.get("name") or not details.get("api_url"): raise ValueError("incomplete provider setup")
+            with db() as con:
+                con.execute("INSERT INTO providers(name,api_url,encrypted_token,created_at) VALUES(?,?,?,?)", (details["name"], details["api_url"], encrypted, datetime.now(timezone.utc).isoformat()))
+                con.execute("UPDATE users SET awaiting=NULL,awaiting_data=NULL WHERE id=?", (uid,))
+            try: await message.delete()
+            except Exception: pass
+            await message.answer(tr(uid, "provider_added"), reply_markup=admin_markup()); return
+        except Exception:
+            logging.exception("Could not store provider")
+            await message.answer(tr(uid, "provider_error", error="configuration error")); return
+    if mode == "markup":
+        try: value = float(text.replace(",", "."))
+        except ValueError:
+            await message.answer(tr(uid, "markup_ask")); return
+        if not 0 <= value <= 500:
+            await message.answer(tr(uid, "markup_ask")); return
+        with db() as con:
+            con.execute("INSERT INTO settings(key,value) VALUES('markup_percent',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(value),))
+            con.execute("UPDATE products SET price=provider_rate*(1+?/100.0) WHERE provider_id IS NOT NULL", (value,))
+            con.execute("UPDATE users SET awaiting=NULL WHERE id=?", (uid,))
+        await message.answer(tr(uid, "markup_done", markup=value), reply_markup=admin_markup()); return
+    if mode == "order_link":
+        with db() as con:
+            p = con.execute("SELECT * FROM products WHERE id=? AND active=1", (user["awaiting_product_id"],)).fetchone()
+            if not p:
+                con.execute("UPDATE users SET awaiting=NULL,awaiting_product_id=NULL,awaiting_link=NULL WHERE id=?", (uid,))
+                await message.answer(tr(uid, "empty")); return
+            fields = provider_custom_fields(p)
+            if fields:
+                state = {"fields": fields, "index": 0, "values": {}}
+                con.execute("UPDATE users SET awaiting='service_field',awaiting_link=?,awaiting_data=? WHERE id=?", (text, json.dumps(state, ensure_ascii=False), uid))
+            else:
+                con.execute("UPDATE users SET awaiting='order_quantity',awaiting_link=?,awaiting_data=NULL WHERE id=?", (text, uid))
+        if fields:
+            await message.answer(tr(uid, "service_field_ask", label=html.escape(fields[0]["label"]))); return
+        await message.answer(tr(uid, "service_quantity_ask", min=p["min_quantity"] or 1, max=p["max_quantity"] or 1000000)); return
+    if mode == "service_field":
+        try: state = json.loads(user["awaiting_data"] or "{}")
+        except json.JSONDecodeError: state = {}
+        fields = state.get("fields", []); index = int(state.get("index", 0)); values = state.get("values", {})
+        if index >= len(fields):
+            with db() as con: con.execute("UPDATE users SET awaiting='order_quantity' WHERE id=?", (uid,))
+            with db() as con: p = con.execute("SELECT min_quantity,max_quantity FROM products WHERE id=?", (user["awaiting_product_id"],)).fetchone()
+            if p: await message.answer(tr(uid, "service_quantity_ask", min=p["min_quantity"] or 1, max=p["max_quantity"] or 1000000))
+            return
+        values[fields[index]["key"]] = text
+        index += 1
+        state["values"] = values; state["index"] = index
+        if index < len(fields):
+            with db() as con: con.execute("UPDATE users SET awaiting_data=? WHERE id=?", (json.dumps(state, ensure_ascii=False), uid))
+            await message.answer(tr(uid, "service_field_ask", label=html.escape(fields[index]["label"]))); return
+        with db() as con:
+            con.execute("UPDATE users SET awaiting='order_quantity',awaiting_data=? WHERE id=?", (json.dumps(state, ensure_ascii=False), uid))
+            p = con.execute("SELECT min_quantity,max_quantity FROM products WHERE id=?", (user["awaiting_product_id"],)).fetchone()
+        if p: await message.answer(tr(uid, "service_quantity_ask", min=p["min_quantity"] or 1, max=p["max_quantity"] or 1000000))
+        return
+    if mode == "order_quantity":
+        try: quantity = int(text)
+        except ValueError:
+            p = None
+            with db() as con: p = con.execute("SELECT min_quantity,max_quantity FROM products WHERE id=?", (user["awaiting_product_id"],)).fetchone()
+            if p: await message.answer(tr(uid, "service_quantity_ask", min=p["min_quantity"] or 1, max=p["max_quantity"] or 1000000))
+            return
+        with db() as con: p = con.execute("SELECT * FROM products WHERE id=? AND active=1", (user["awaiting_product_id"],)).fetchone()
+        if not p:
+            await message.answer(tr(uid, "empty")); return
+        min_q = p["min_quantity"] or 1; max_q = p["max_quantity"] or 1000000
+        if not min_q <= quantity <= max_q:
+            await message.answer(tr(uid, "service_quantity_bad", min=min_q, max=max_q)); return
+        try: extra_fields = json.loads(user["awaiting_data"] or "{}").get("values", {})
+        except (json.JSONDecodeError, AttributeError): extra_fields = {}
+        await submit_provider_order(message, bot, user, p, quantity, extra_fields); return
+    if mode not in (None, "topup", "support", "supplier"):
+        with db() as con: con.execute("UPDATE users SET awaiting=NULL WHERE id=?", (uid,))
+    # A number is accepted as a top-up amount when the wallet flow is active.
+    try:
+        amount = float(text.replace(",", "."))
+        if amount <= 0: raise ValueError
+    except ValueError:
+        amount = None
+    if mode == "topup" and amount is None:
+        await message.answer(tr(uid, "bad_amount")); return
+    if amount is not None and mode in (None, "topup"):
+        with db() as con:
+            con.execute("INSERT INTO requests(user_id,kind,amount,created_at) VALUES(?,'topup',?,?)", (uid, amount, datetime.now(timezone.utc).isoformat()))
+            con.execute("UPDATE users SET awaiting=NULL WHERE id=?", (uid,))
+        await message.answer(tr(uid, "topup_sent"))
+        for admin in ADMIN_IDS:
+            try: await bot.send_message(admin, tr(uid, "topup_notice", uid=uid, amount=amount))
+            except Exception: logging.exception("Could not notify admin %s", admin)
+        return
+    kind = mode if mode in ("support", "supplier") else "support"
+    with db() as con:
+        con.execute("INSERT INTO requests(user_id,kind,body,created_at) VALUES(?,?,?,?)", (uid, kind, text, datetime.now(timezone.utc).isoformat()))
+        con.execute("UPDATE users SET awaiting=NULL WHERE id=?", (uid,))
+    template = "supplier_notice" if kind == "supplier" else "support_notice"
+    for admin in ADMIN_IDS:
+        try: await bot.send_message(admin, tr(uid, template, uid=uid, text=html.escape(text)))
+        except Exception: logging.exception("Could not notify admin %s", admin)
+    await message.answer(tr(uid, "supplier_sent" if kind == "supplier" else "support_sent"))
+
+
+async def main():
+    if not BOT_TOKEN:
+        raise SystemExit("Set BOT_TOKEN in your environment before starting the bot.")
+    init_db()
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    if os.getenv("WEBHOOK_MODE", "").lower() in ("1", "true", "yes"):
+        from aiohttp import web
+        external_url = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+        if not external_url:
+            raise SystemExit("WEBHOOK_MODE needs RENDER_EXTERNAL_URL.")
+        secret = hashlib.sha256(("telegram-webhook:" + BOT_TOKEN).encode()).hexdigest()
+
+        async def health(_request):
+            return web.json_response({"status": "ok"})
+
+        async def telegram_update(request):
+            supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+            if not hmac.compare_digest(supplied, secret):
+                raise web.HTTPForbidden()
+            try: update = Update.model_validate(await request.json())
+            except Exception: raise web.HTTPBadRequest(text="Invalid update")
+            await dp.feed_update(bot, update)
+            return web.Response(text="ok")
+
+        app = web.Application()
+        app.router.add_get("/", health)
+        app.router.add_post("/telegram", telegram_update)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000")))
+        await site.start()
+        await bot.set_webhook(f"{external_url}/telegram", secret_token=secret, allowed_updates=dp.resolve_used_update_types())
+        logging.info("Telegram webhook server started")
+        try: await asyncio.Event().wait()
+        finally:
+            await runner.cleanup()
+            await bot.session.close()
+    else:
+        await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
