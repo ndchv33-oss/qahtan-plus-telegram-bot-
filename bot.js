@@ -196,14 +196,12 @@ let waitingForMarkup = new Set();
 let waitingForGameMarkup = new Set();
 let waitingForDigitalMarkup = new Set();
 let waitingForAiMarkup = new Set();
-let waitingForReferralPercent = new Set();
 let waitingForBroadcast = new Set();
 const transferSessions = new Map();
 const assistantTextSessions = new Set();
 const assistantTextHistory = new Map();
 const buttonEditSessions = new Map();
 const paymentAccountEditSessions = new Map();
-const paymentMethodAdminSessions = new Map();
 const southPaymentAdminSessions = new Map();
 const binancePayCredentialSessions = new Map();
 const networkCredentialSessions = new Map();
@@ -231,12 +229,12 @@ const contestAdminSessions = new Map();
 const currencyAdminSessions = new Map();
 const supportAdminSessions = new Set();
 const interactiveSessionStores = [
-    transferSessions, buttonEditSessions, paymentAccountEditSessions, paymentMethodAdminSessions, binancePayCredentialSessions, networkCredentialSessions, emojiIdSessions,
+    transferSessions, buttonEditSessions, paymentAccountEditSessions, binancePayCredentialSessions, networkCredentialSessions, emojiIdSessions,
     refundSessions, orderLookupSessions, cardSessions, serviceSessions,
     manualStockDeleteSessions, manualAiServiceDeleteSessions, providerSessions,
     orderSessions, accountAdminSessions, adminLookupSessions, adminManagementSessions, resellerApiAdminSessions,
     toolAdminSessions, freeToolAdminSessions, toolPurchaseSessions, mandatorySubscriptionSessions, rechargeSessions, depositAmountReviewSessions, contestEntrySessions, contestAdminSessions,
-    waitingForReward, waitingForMarkup, waitingForGameMarkup, waitingForDigitalMarkup, waitingForReferralPercent,
+    waitingForReward, waitingForMarkup, waitingForGameMarkup, waitingForDigitalMarkup,
     waitingForAiMarkup, waitingForBroadcast, geminiCredentialSessions, assistantTextSessions,
     ordersChannelInputSessions, ordersChannelMessageSessions, currencyAdminSessions, supportAdminSessions, activationChannelInputSessions,
 ];
@@ -247,7 +245,7 @@ const storeBackupPath = `${storePath}.bak`;
 const configuredStoreBackupIntervalMs = Number(process.env.STORE_BACKUP_INTERVAL_MS ?? 600_000);
 const STORE_BACKUP_INTERVAL_MS = Number.isFinite(configuredStoreBackupIntervalMs) ? Math.max(60_000, configuredStoreBackupIntervalMs) : 600_000;
 let lastStoreBackupAt = 0;
-const initialStore = { schemaVersion: 2, adminIds: [], users: {}, reward: 0, rewardUsd: 0.10, referralPercent: 0, markupPercent: 0, gameMarkupPercent: 0, digitalMarkupPercent: 0, aiMarkupPercent: 0, providerPriceOnlyInitialized: true, giftCards: {}, services: [], providers: [], tools: [], freeTools: [], toolOrders: [], paymentMethods: [], requiredChannels: [], mandatorySubscriptionEnabled: false, mandatorySubscriptionTitle: "🔒︙اشتراك إجباري", mandatorySubscriptionText: "⚠️︙عذراً، لا يمكنك استخدام البوت إلا بعد الاشتراك في القنوات التالية:", mandatoryJoinButtonText: "📢 انضم إلى", mandatoryVerifyButtonText: "✅ تحقق من الاشتراك", mainMenuSections: {}, orders: [], balanceLogs: [], depositRequests: [], adminStatsResetAt: "", adminStatsResetUserCount: 0, southPaymentMethod: null, binancePaymentDestinations: {}, contest: { active: false, title: "قحطان بلاس", prizeText: "", channelId: "", channelUrl: "", participants: [], voters: {} } };
+const initialStore = { schemaVersion: 2, adminIds: [], users: {}, reward: 0, rewardUsd: 0.10, markupPercent: 0, gameMarkupPercent: 0, digitalMarkupPercent: 0, aiMarkupPercent: 0, providerPriceOnlyInitialized: true, giftCards: {}, services: [], providers: [], tools: [], freeTools: [], toolOrders: [], requiredChannels: [], mandatorySubscriptionEnabled: false, mandatorySubscriptionTitle: "🔒︙اشتراك إجباري", mandatorySubscriptionText: "⚠️︙عذراً، لا يمكنك استخدام البوت إلا بعد الاشتراك في القنوات التالية:", mandatoryJoinButtonText: "📢 انضم إلى", mandatoryVerifyButtonText: "✅ تحقق من الاشتراك", mainMenuSections: {}, orders: [], balanceLogs: [], depositRequests: [], adminStatsResetAt: "", adminStatsResetUserCount: 0, southPaymentMethod: null, binancePaymentDestinations: {}, contest: { active: false, title: "قحطان بلاس", prizeText: "", channelId: "", channelUrl: "", participants: [], voters: {} } };
 // أسعار الصرف مطلوبة أثناء إعادة حساب أسعار الخدمات عند تحميل قاعدة البيانات.
 const SOUTH_YER_PER_USD = 1600;
 const NORTH_YER_PER_USD = 538;
@@ -277,7 +275,6 @@ function loadStore() {
 }
 let store = loadStore();
 hydrateProviderCredentials(store.providers, token);
-store.referralPercent = Number.isFinite(Number(store.referralPercent)) ? Math.min(100, Math.max(0, Number(store.referralPercent))) : 0;
 store.adminIds = Array.isArray(store.adminIds) ? store.adminIds.map(Number).filter(id => Number.isSafeInteger(id) && id > 0 && id !== OWNER_ID) : [];
 store.buttonLabels ??= {};
 store.buttonIcons ??= {};
@@ -289,7 +286,6 @@ if (!store.subButtonStyles || typeof store.subButtonStyles !== "object" || Array
 store.buttonScreenColors ??= {};
 if (!store.buttonScreenColors || typeof store.buttonScreenColors !== "object" || Array.isArray(store.buttonScreenColors)) store.buttonScreenColors = {};
 store.mainMenuSections ??= {};
-store.paymentMethods = Array.isArray(store.paymentMethods) ? store.paymentMethods.filter(method => method && Number.isSafeInteger(Number(method.id)) && Number(method.id) > 0 && String(method.name ?? "").trim() && String(method.details ?? "").trim()).map(method => ({ id: Number(method.id), name: String(method.name).trim().slice(0, 48), details: String(method.details).trim().slice(0, 3000), emoji: String(method.emoji ?? "💳").slice(0, 8), active: method.active !== false })) : [];
 const buttonScreenCatalog = new Map();
 const buttonScreenPickerIndices = new Map();
 function isAdmin(userId) {
@@ -878,9 +874,9 @@ function affordableQuantity(service, user) {
     return basePrice > 0 ? Math.floor(user.balance * 1000 / basePrice) : (service.max || 0);
 }
 const mainMenuDefaults = {
-    main_free_services: "🎁 خدمات مجانية", main_rashq: "🧾 بدء طلبية رشق جديدة", main_tools: "🛠️ أدوات البرمجة", main_games: "🎮 الألعاب والبطاقات", main_contest: "🏆 مشاركة مسابقة", main_subscriptions: "🤖 الاشتراكات الرقمية", main_favorites: "✨ خدماتي المفضلة", main_card_topup: "🎟 شحن كرت", main_topup: "💳 شحن حسابك", main_referral: "📣 مشاركة رابط الدعوة", main_refund: "🔄 طلب تعويض", main_history: "👤 الملف الشخصي", main_transfer: "↔️ تحويل رصيد", main_currency: "💱 تغيير العملة", main_support: "⚠️ طلب المساعدة"
+    main_free_services: "🎁 خدمات مجانية", main_rashq: "🧾 بدء طلبية رشق جديدة", main_tools: "🛠️ أدوات البرمجة", main_games: "🎮 الألعاب والبطاقات", main_contest: "🏆 مشاركة مسابقة", main_subscriptions: "🤖 الاشتراكات الرقمية", main_favorites: "✨ خدماتي المفضلة", main_card_topup: "🎟 شحن كرت", main_topup: "💳 شحن حسابك", main_referral: "📣 مشاركة رابط الدعوة", main_refund: "🔄 طلب تعويض", main_history: "👤 الملف الشخصي", main_transfer: "↔️ تحويل رصيد", main_currency: "💱 تغيير العملة", main_settings: "⚙️ المزيد والإعدادات", main_support: "⚠️ طلب المساعدة"
 };
-const mainMenuRows = [["main_free_services", "free_services"], ["main_rashq", "new_order"], ["main_tools", "programming_tools", "main_games", "digital_services"], ["main_contest", "contest_main"], ["main_subscriptions", "digital_subscriptions", "main_favorites", "favorites"], ["main_card_topup", "card_top_up", "main_topup", "top_up"], ["main_referral", "free_balance"], ["main_refund", "refund", "main_history", "profile"], ["main_transfer", "transfer", "main_currency", "currency"], ["main_support", "support"]];
+const mainMenuRows = [["main_free_services", "free_services"], ["main_rashq", "new_order"], ["main_tools", "programming_tools", "main_games", "digital_services"], ["main_contest", "contest_main"], ["main_subscriptions", "digital_subscriptions", "main_favorites", "favorites"], ["main_card_topup", "card_top_up", "main_topup", "top_up"], ["main_referral", "free_balance"], ["main_refund", "refund", "main_history", "profile"], ["main_transfer", "transfer", "main_currency", "currency"], ["main_settings", "settings"], ["main_support", "support"]];
 // هذه القائمة خاصة بأزرار القائمة الرئيسية فقط؛ لا تشمل خدمات المزود أو أزرار الأقسام الداخلية.
 let migratedMainMenuLabels = false;
 const oldEnglishMainMenuLabels = new Set(["🎁 Free Services", "🧾 New Order", "🛠️ Developer Tools", "🎮 Games & Cards", "🏆 Contest", "🤖 Digital Subscriptions", "✨ Favorites", "🎟 Recharge Card", "💳 Recharge Account", "📣 Invite Friends", "🔄 Request Refund", "👤 My Profile", "↔️ Transfer Balance", "💱 Change Currency", "⚙️ More & Settings", "⚠️ Support"]);
@@ -1167,18 +1163,7 @@ function profileKeyboard() {
 function customCurrenciesAdminKeyboard() {
     return { inline_keyboard: [
         [{ text: "➕ إضافة عملة", callback_data: "currency_admin_add" }],
-        ...store.customCurrencies.map(currency => [{ text: `✏️ ${currency.label} (${currency.code})`, callback_data: `currency_admin_edit_${currency.code}` }, { text: `🗑 حذف`, callback_data: `currency_admin_delete_${currency.code}` }]),
-        [{ text: "🔙 لوحة الإدارة", callback_data: "admin_panel" }],
-    ] };
-}
-function paymentMethodsAdminKeyboard() {
-    return { inline_keyboard: [
-        [{ text: "➕ إضافة طريقة دفع", callback_data: "payment_method_add" }],
-        ...store.paymentMethods.map(method => [
-            { text: `✏️ ${method.emoji} ${method.name}`.slice(0, 60), callback_data: `payment_method_edit_${method.id}` },
-            { text: "🗑 حذف", callback_data: `payment_method_delete_${method.id}` },
-        ]),
-        [{ text: "🔙 إدارة حسابات الدفع", callback_data: "payment_accounts_admin" }],
+        ...store.customCurrencies.map(currency => [{ text: `🗑 حذف ${currency.label} (${currency.code})`, callback_data: `currency_admin_delete_${currency.code}` }]),
         [{ text: "🔙 لوحة الإدارة", callback_data: "admin_panel" }],
     ] };
 }
@@ -1212,7 +1197,6 @@ function rechargeKeyboard() {
         [buttonObject("payment_binance", "pay_binance")],
         [{ text: "💠 شام كاش (دولار)", callback_data: "pay_bcash_syria" }],
         [buttonObject("payment_international", "pay_international")],
-        ...store.paymentMethods.filter(method => method.active !== false).map(method => [{ text: `${method.emoji || "💳"} ${method.name}`.slice(0, 64), callback_data: `pay_custom_${method.id}` }]),
         [{ text: "👨🏻‍💼🧰 مساعدة أو استفسار؟", callback_data: "recharge_help" }],
         [{ text: "🔙 رجوع", callback_data: "user_main_menu" }],
     );
@@ -1527,7 +1511,7 @@ function paymentAccountsAdminKeyboard(userId) {
     const southRows = isOwner(userId) ? [
         [{ text: `💳 حسابات دفع الجنوب (${southAccounts.length})`, callback_data: "south_payment_admin" }],
     ] : [];
-    return { inline_keyboard: [[{ text: `🇺🇸 حساب الدولار: ${kuraimiAccounts.USD}`, callback_data: "payment_account_edit_USD" }], [{ text: `🇸🇦 حساب السعودي: ${kuraimiAccounts.SAR}`, callback_data: "payment_account_edit_SAR" }], [{ text: `🇾🇪 حساب الشمال: ${kuraimiAccounts.YER_NORTH}`, callback_data: "payment_account_edit_YER_NORTH" }], [{ text: `🇾🇪 حساب الجنوب: ${kuraimiAccounts.YER_SOUTH}`, callback_data: "payment_account_edit_YER_SOUTH" }], [{ text: `🇾🇪 حوالات شمالية: ${paymentCommonAccounts.north_transfer}`, callback_data: "payment_account_edit_north_transfer" }], [{ text: `💳 رقم المحافظ: ${paymentCommonAccounts.onecash}`, callback_data: "payment_account_edit_onecash" }], [{ text: `🇮🇶 زين كاش: ${paymentCommonAccounts.iraq_zain_cash}`, callback_data: "payment_account_edit_iraq_zain_cash" }], [{ text: `🇮🇶 ماستر كارد: ${paymentCommonAccounts.iraq_mastercard}`, callback_data: "payment_account_edit_iraq_mastercard" }], ...southRows, [{ text: "🧾 إضافة/تعديل/حذف طرق دفع مخصصة", callback_data: "payment_methods_admin" }], ...(isOwner(userId) ? [[{ text: "🔶 إعداد Binance Pay للشحن التلقائي", callback_data: "payment_account_binance" }], [{ text: "✏️ تعديل Binance Pay ID وعناوين المحافظ", callback_data: "payment_destinations_admin" }]] : []), [{ text: "🔙 لوحة التحكم", callback_data: "admin_panel" }]] };
+    return { inline_keyboard: [[{ text: `🇺🇸 حساب الدولار: ${kuraimiAccounts.USD}`, callback_data: "payment_account_edit_USD" }], [{ text: `🇸🇦 حساب السعودي: ${kuraimiAccounts.SAR}`, callback_data: "payment_account_edit_SAR" }], [{ text: `🇾🇪 حساب الشمال: ${kuraimiAccounts.YER_NORTH}`, callback_data: "payment_account_edit_YER_NORTH" }], [{ text: `🇾🇪 حساب الجنوب: ${kuraimiAccounts.YER_SOUTH}`, callback_data: "payment_account_edit_YER_SOUTH" }], [{ text: `🇾🇪 حوالات شمالية: ${paymentCommonAccounts.north_transfer}`, callback_data: "payment_account_edit_north_transfer" }], [{ text: `💳 رقم المحافظ: ${paymentCommonAccounts.onecash}`, callback_data: "payment_account_edit_onecash" }], [{ text: `🇮🇶 زين كاش: ${paymentCommonAccounts.iraq_zain_cash}`, callback_data: "payment_account_edit_iraq_zain_cash" }], [{ text: `🇮🇶 ماستر كارد: ${paymentCommonAccounts.iraq_mastercard}`, callback_data: "payment_account_edit_iraq_mastercard" }], ...southRows, ...(isOwner(userId) ? [[{ text: "🔶 إعداد Binance Pay للشحن التلقائي", callback_data: "payment_account_binance" }], [{ text: "✏️ تعديل Binance Pay ID وعناوين المحافظ", callback_data: "payment_destinations_admin" }]] : []), [{ text: "🔙 لوحة التحكم", callback_data: "admin_panel" }]] };
 }
 function southPaymentAdminKeyboard(userId) {
     const accounts = store.southPaymentMethod?.accounts ?? [];
@@ -2108,7 +2092,6 @@ const adminKeyboard = { inline_keyboard: [
         [{ text: "📊 إحصائيات البوت", callback_data: "admin_stats" }],
         [{ text: "🏆 إدارة مسابقة المشاركة", callback_data: "contest_admin" }],
         [{ text: "💳 إدارة حسابات الدفع", callback_data: "payment_accounts_admin" }],
-        [{ text: "🧾 إضافة/تعديل/حذف طرق الدفع", callback_data: "payment_methods_admin" }],
         [{ text: "💱 إدارة العملات وأسعار الصرف", callback_data: "currency_admin" }],
         [{ text: "👤 إدارة حساب الدعم", callback_data: "support_account_admin" }],
         [{ text: "👥 إدارة المستخدمين", callback_data: "admin_users" }, { text: "📋 إدارة الطلبات", callback_data: "admin_orders" }],
@@ -2137,7 +2120,6 @@ const adminKeyboard = { inline_keyboard: [
         [{ text: "➕ زيادة المكافأة", callback_data: "reward_up" }, { text: "➖ تخفيض المكافأة", callback_data: "reward_down" }],
         [{ text: "✏️ تحديد قيمة المكافأة", callback_data: "reward_set" }],
         [{ text: "📊 قيمة المكافأة الحالية", callback_data: "reward_value" }],
-        [{ text: `📈 نسبة عمولة الدعوات: ${formatNumber(store.referralPercent, 2)}%`, callback_data: "referral_percent_set" }, { text: "🗑 حذف النسبة", callback_data: "referral_percent_delete" }],
         [{ text: "🔛 تشغيل البوت", callback_data: "maintenance_on" }, { text: "⏸️ إيقاف مؤقت", callback_data: "maintenance_off" }],
         [{ text: "📢 إرسال إشعار عام", callback_data: "broadcast_start" }],
         [{ text: "📈 تحديد زيادة أسعار الرشق", callback_data: "markup_set" }, { text: "📊 نسبة الرشق الحالية", callback_data: "markup_value" }],
@@ -2171,7 +2153,7 @@ const adminOrdersKeyboard = { inline_keyboard: [
 const providerBackKeyboard = { inline_keyboard: [[{ text: "🔙 لوحة التحكم", callback_data: "admin_panel" }]] };
 function providerInfoKeyboard(providerId) {
     const provider = store.providers.find(item => Number(item.id) === Number(providerId));
-    return { inline_keyboard: [[{ text: "🧪 فحص الاتصال والرصيد", callback_data: `provider_test_${providerId}` }], [{ text: "🔄 مزامنة الخدمات والأسعار", callback_data: `provider_sync_${providerId}` }], [{ text: "🗑 حذف المزوّد", callback_data: `provider_delete_${providerId}` }], [{ text: "⚠️ ضبط حد تنبيه الرصيد", callback_data: `provider_alert_threshold_${providerId}` }], ...(!isDhruProvider(provider) ? [[{ text: "🧰 اختيار خدمات المزوّد", callback_data: `provider_services_${providerId}` }]] : []), [{ text: "🔙 قائمة المزوّدين", callback_data: "provider_list" }]] };
+    return { inline_keyboard: [[{ text: "🧪 فحص الاتصال والرصيد", callback_data: `provider_test_${providerId}` }], [{ text: "⚠️ ضبط حد تنبيه الرصيد", callback_data: `provider_alert_threshold_${providerId}` }], ...(!isDhruProvider(provider) ? [[{ text: "🧰 اختيار خدمات المزوّد", callback_data: `provider_services_${providerId}` }]] : []), [{ text: "🔙 قائمة المزوّدين", callback_data: "provider_list" }]] };
 }
 function mandatoryChannelsKeyboard() {
     const rows = requiredChannels.map((channel, index) => [{ text: `📢 ${channel}`, url: `https://t.me/${channel.slice(1)}` }, { text: "🗑 حذف", callback_data: `mandatory_channel_delete_${index}` }]);
@@ -3853,35 +3835,12 @@ function orderStatusText(order, service) {
     const orderPrice = `${formatCurrency(displayAmount(order.cost, user), 4)}${currencySymbol}`;
     return completed ? `✅︙تم اكتمال طلبك بنجاح 💙\n━━━━━━━━━━━━━━━━━━━━━\n📦︙رقم الطلب : #${order.id}\n📂︙القسم : ${escapeHtml(platformName)}\n🛒︙الخدمة : ${serviceName}\n🔗︙الرابط : [ ${safeLink} ]\n🔢︙الكمية : ${order.quantity}\n💰︙السعر الكلي : ${orderPrice}\n📊︙تم التنفيذ : ${done}\n⏳︙المتبقي : ${remains}\n📌︙الحالة : ✅️ مكتمل\n⏰︙الوقت : 🗓️ ${time}\n━━━━━━━━━━━━━━━━━━━━━\n🎉︙تم تنفيذ طلبك بالكامل بنجاح\n💙︙شكرًا لاستخدامك خدماتنا` : `✅︙تم تنفيذ الطلب بنجاح!\n\n♻️︙الخدمة: ${serviceName}\n📦︙الكمية: ${order.quantity}\n💰︙السعر الكلي: ${orderPrice}\n🧾︙رقم الطلب: ${order.id}\n🔗︙الرابط: ${safeLink}\n\n🏷︙العدد المطلوب: ${order.quantity}\n📊︙العدد المكتمل: ${done}\n🅿️︙العدد المتبقي: ${remains}\n🔘︙الحالة: ${escapeHtml(String(order.status))}⏳`;
 }
-async function creditReferralCommissionForOrder(order) {
-    if (!order || order.referralCommissionSettledAt) return 0;
-    const purchaser = getUser(order.userId);
-    const inviterId = Number(purchaser.invitedBy ?? 0);
-    const percent = Math.min(100, Math.max(0, Number(store.referralPercent) || 0));
-    const amount = inviterId > 0 && inviterId !== Number(order.userId) ? roundMoney(Math.max(0, Number(order.cost) || 0) * percent / 100) : 0;
-    order.referralCommissionSettledAt = new Date().toISOString();
-    order.referralCommissionPercent = percent;
-    order.referralCommissionAmount = amount;
-    if (amount > 0) {
-        const inviter = getUser(inviterId);
-        inviter.balance = roundMoney(Number(inviter.balance ?? 0) + amount);
-        inviter.earnings = roundMoney(Number(inviter.earnings ?? 0) + amount);
-        logBalance(inviterId, amount, "credit", `عمولة إحالة ${percent}% من الطلب #${order.id}`, OWNER_ID);
-    }
-    save();
-    if (amount > 0) {
-        const inviter = getUser(inviterId);
-        await sendNotice(inviterId, `🎉 تمت إضافة عمولة إحالة من طلب مكتمل.\n\n📦 الطلب: #${order.id}\n📈 النسبة: ${formatNumber(percent, 2)}%\n💰 العمولة: ${formatCurrency(displayAmount(amount, inviter), 4)} ${normalizeCurrency(inviter.currency).symbol}`);
-    }
-    return amount;
-}
 async function notifyCompletedOrderOnce(order, service) {
     if (order.completedNotifiedAt) {
         await notifyOrderChannelStatusOnce(order, service);
         return;
     }
     order.completedAt ??= new Date().toISOString();
-    await creditReferralCommissionForOrder(order);
     order.completedNotifiedAt = new Date().toISOString();
     save();
     await sendNotice(order.userId, orderStatusText(order, service));
@@ -4075,7 +4034,7 @@ async function sendAdminMenu(chatId) {
     const previousMessageId = lastAdminMenuMessage.get(chatId);
     if (previousMessageId)
         await call("deleteMessage", { chat_id: chatId, message_id: previousMessageId });
-    const result = await send(chatId, `🛠 لوحة التحكم\n\nمكافأة تسجيل الدعوة: $${formatNumber(store.rewardUsd, 2)}\nعمولة الطلبات المكتملة: ${formatNumber(store.referralPercent, 2)}%\nعدد الخدمات: ${store.services.length}`, adminKeyboard);
+    const result = await send(chatId, `🛠 لوحة التحكم المخفية\n\nمكافأة الدعوة الحالية: $${formatNumber(store.rewardUsd, 2)}\nعدد الخدمات: ${store.services.length}`, adminKeyboard);
     if (result.ok && result.result?.message_id)
         lastAdminMenuMessage.set(chatId, Number(result.result.message_id));
     return result;
@@ -4184,7 +4143,7 @@ function subscriptionMessage() { return `${store.mandatorySubscriptionTitle}\n\n
 function accountCode(id) { return `BOT-${id.toString(36).toUpperCase().padStart(7, "0")}`; }
 function accountIdFromCode(value) { const normalized = value.trim().toUpperCase(); if (!/^BOT-[0-9A-Z]+$/.test(normalized))
     return null; const id = Number.parseInt(normalized.slice(4), 36); return Number.isSafeInteger(id) && id > 0 ? id : null; }
-function welcomeMessage(id) { const user = getUser(id); const currency = normalizeCurrency(user.currency); const displayName = escapeHtml(String(user.displayName || (user.username ? `@${user.username}` : "مستخدم تيليجرام"))); return `👤 ${displayName}\n🆔 الآيدي: <code>${id}</code>\n💰 الرصيد: ${formatCurrency(displayAmount(user.balance, user), 4)} ${currency.symbol}\n💸 المصروف: ${formatCurrency(displayAmount(user.spending, user), 4)} ${currency.symbol}\n💱 العملة: ${escapeHtml(currency.label)}`; }
+function welcomeMessage(id) { const user = getUser(id); const currency = normalizeCurrency(user.currency); const displayName = escapeHtml(String(user.displayName || (user.username ? `@${user.username}` : "مستخدم تيليجرام"))); return `💙 أهلًا ${displayName}\n\n👤 رقم الحساب: <code>${accountCode(id)}</code>\n🆔 رقم تيليجرام: <code>${id}</code>\n💰 الرصيد: ${formatCurrency(displayAmount(user.balance, user), 4)} ${currency.symbol}\n💸 إجمالي المصروف: ${formatCurrency(displayAmount(user.spending, user), 4)} ${currency.symbol}\n💱 العملة: ${currency.label}\n\nاختر من القائمة أدناه.`; }
 function referralRewardBase() { return store.rewardUsd * SOUTH_YER_PER_USD; }
 function referralRewardText(user) { const currency = user.currency ?? { label: "يمني / جنوب 🇾🇪", symbol: "﷼ج" }; return `${formatCurrency(displayAmount(referralRewardBase(), user), 4)}${currency.symbol}`; }
 function referralLeaderboardText() {
@@ -4197,7 +4156,7 @@ function referralLeaderboardText() {
     const badges = ["🥇", "🥈", "🥉", "🏅", "🏅"];
     return top.map((entry, index) => `${badges[index]}: (${entry.referrals}) -> ${entry.userId}`).join("\n");
 }
-function referralMessage(id) { const user = getUser(id); const currency = normalizeCurrency(user.currency); const link = `https://t.me/${botUsername}?start=PLUS-${id}`; return `🔗 <b>رابط الدعوة الخاص بك</b>\n\n<code>${link}</code>\n\nشارك الرابط مع أصدقائك. عدد المستخدمين الذين دعوتهم: ${user.referrals}\nأرباح الدعوات: ${formatCurrency(displayAmount(user.earnings, user), 4)} ${currency.symbol}\nمكافأة التسجيل: $${formatNumber(store.rewardUsd, 2)}\nعمولة الطلبات المكتملة: ${formatNumber(store.referralPercent, 2)}%`; }
+function referralMessage(id) { const user = getUser(id); const currency = normalizeCurrency(user.currency); const link = `https://t.me/${botUsername}?start=PLUS-${id}`; return `🔗 <b>رابط الدعوة الخاص بك</b>\n\n<code>${link}</code>\n\nشارك الرابط مع أصدقائك. عدد المستخدمين الذين دعوتهم: ${user.referrals}\nأرباح الدعوات: ${formatCurrency(displayAmount(user.earnings, user), 4)} ${currency.symbol}\nمكافأة كل دعوة: $${formatNumber(store.rewardUsd, 2)}`; }
 const providerFieldLabels = {
     player_id: "أيدي اللاعب في اللعبة",
     zone_id: "الزون ID",
@@ -4682,17 +4641,16 @@ async function submitCryptoTransaction(chatId, userId, session, rawValue) {
     if (!txHash) return send(chatId, `⚠️ أرسل رقم TxID صحيحًا أو رابط المعاملة من مستكشف ${session.method === "trc20" ? "TRONSCAN" : "BscScan"}.`, rechargeCancelKeyboard());
     return submitChainTransaction(chatId, userId, session, txHash);
 }
-function paymentMethodLabel(method) { const customMatch = /^custom_(\d+)$/.exec(String(method ?? "")); if (customMatch) return store.paymentMethods.find(item => item.id === Number(customMatch[1]))?.name ?? `طريقة دفع مخصصة #${customMatch[1]}`; return ({ kuraimi: "بنك الكريمي", iraq_zain_cash: "الدفع من العراق — زين كاش", iraq_mastercard: "الدفع من العراق — ماستر كارد", jordan: "الدفع من الأردن — Orange Money", algeria: "الدفع من الجزائر — BaridiMob", lebanon: "الدفع من لبنان — Whish Money", binance: "Binance (تحقق تلقائي)", binance_pay: "Binance Pay (تحقق تلقائي)", bep20: "USDT (BEP20)", trc20: "USDT (TRC20)", onecash: "ون كاش", jawali: "جوالي", jeeb: "جيب", cash: "كاش", north_transfer: "حوالات شمالية (أي صرافة داخل الشمال)", bcash_syria: "شام كاش", south_transfer: "دفع الجنوب (ريال سعودي)" })[method] ?? "بنك الكريمي"; }
+function paymentMethodLabel(method) { return ({ kuraimi: "بنك الكريمي", iraq_zain_cash: "الدفع من العراق — زين كاش", iraq_mastercard: "الدفع من العراق — ماستر كارد", jordan: "الدفع من الأردن — Orange Money", algeria: "الدفع من الجزائر — BaridiMob", lebanon: "الدفع من لبنان — Whish Money", binance: "Binance (تحقق تلقائي)", binance_pay: "Binance Pay (تحقق تلقائي)", bep20: "USDT (BEP20)", trc20: "USDT (TRC20)", onecash: "ون كاش", jawali: "جوالي", jeeb: "جيب", cash: "كاش", north_transfer: "حوالات شمالية (أي صرافة داخل الشمال)", bcash_syria: "شام كاش", south_transfer: "دفع الجنوب (ريال سعودي)" })[method] ?? "بنك الكريمي"; }
 function maskSensitive(value, keepStart = 3, keepEnd = 3) {
     const text = String(value ?? "");
     if (text.length <= keepStart + keepEnd) return "••••";
     return `${text.slice(0, keepStart)}••••${text.slice(-keepEnd)}`;
 }
 function depositTopUpButton(method) {
-    const customMethod = /^custom_\d+$/.test(String(method ?? "").trim().toLowerCase());
-    const normalized = customMethod ? "bot" : method === "binance_pay" ? "binance" : String(method ?? "").trim().toLowerCase();
+    const normalized = method === "binance_pay" ? "binance" : String(method ?? "").trim().toLowerCase();
     if (!botUsername || !/^\w+$/.test(normalized)) return { inline_keyboard: [] };
-    return { inline_keyboard: [[{ text: customMethod ? "💳 فتح البوت لطرق الشحن" : `💳 تغذية الحساب عبر ${paymentMethodLabel(method)}`, url: `https://t.me/${botUsername}?start=${customMethod ? "BOT" : `TOPUP-${normalized}`}` }]] };
+    return { inline_keyboard: [[{ text: `💳 تغذية الحساب عبر ${paymentMethodLabel(method)}`, url: `https://t.me/${botUsername}?start=TOPUP-${normalized}` }]] };
 }
 async function notifyDepositAdmin(request, message) {
     const user = getUser(request.userId);
@@ -4850,22 +4808,6 @@ async function handle(update) {
         if (geminiCredentialSessions.has(userId) && /^\/cancel(?:@\w+)?$/i.test(text)) { geminiCredentialSessions.delete(userId); return send(chatId, "✅ تم إلغاء إدخال مفتاح Gemini.", geminiApiAdminKeyboard()); }
         if (assistantTextSessions.has(userId) && text && !text.startsWith("/")) return answerAssistantText(chatId, userId, text);
         if (currencyAdminSessions.has(userId) && /^\/cancel(?:@\w+)?$/i.test(text)) { currencyAdminSessions.delete(userId); return send(chatId, "تم إلغاء تعديل العملة.", customCurrenciesAdminKeyboard()); }
-        if (paymentMethodAdminSessions.has(userId) && /^\/cancel(?:@\w+)?$/i.test(text)) { paymentMethodAdminSessions.delete(userId); return send(chatId, "تم إلغاء تعديل طريقة الدفع.", paymentMethodsAdminKeyboard()); }
-        if (paymentMethodAdminSessions.has(userId)) {
-            const session = paymentMethodAdminSessions.get(userId);
-            if (!isAdmin(userId) || chatId !== userId) { paymentMethodAdminSessions.delete(userId); return send(chatId, "إدارة طرق الدفع متاحة للمشرفين عبر المحادثة الخاصة مع البوت فقط."); }
-            const separator = text.indexOf("|");
-            const name = separator >= 0 ? text.slice(0, separator).trim() : "";
-            const details = separator >= 0 ? text.slice(separator + 1).trim() : "";
-            if (!name || name.length > 48 || details.length < 3 || details.length > 3000)
-                return send(chatId, "⚠️ البيانات غير صحيحة. أرسلها بهذا الشكل:\nاسم طريقة الدفع | تعليمات التحويل أو بيانات الحساب\n\nاسم الطريقة حتى 48 حرفًا، والتفاصيل حتى 3000 حرف. أرسل /cancel للإلغاء.", { inline_keyboard: [[{ text: "❌ إلغاء", callback_data: "payment_method_cancel" }]] });
-            let method = session.mode === "edit" ? store.paymentMethods.find(item => item.id === session.id) : null;
-            if (session.mode === "edit" && !method) { paymentMethodAdminSessions.delete(userId); return send(chatId, "⚠️ طريقة الدفع لم تعد موجودة.", paymentMethodsAdminKeyboard()); }
-            if (method) { method.name = name; method.details = details; }
-            else { const id = Math.max(0, ...store.paymentMethods.map(item => Number(item.id) || 0)) + 1; method = { id, name, details, emoji: "💳", active: true }; store.paymentMethods.push(method); }
-            paymentMethodAdminSessions.delete(userId); save();
-            return send(chatId, `✅ تم حفظ طريقة الدفع «${escapeHtml(method.name)}». ستظهر للمستخدمين ضمن «شحن حسابك».`, paymentMethodsAdminKeyboard());
-        }
         if (currencyAdminSessions.has(userId)) {
             if (!isAdmin(userId) || chatId !== userId) { currencyAdminSessions.delete(userId); return send(chatId, "إدارة العملات متاحة للمشرفين عبر المحادثة الخاصة مع البوت فقط."); }
             const [rawCode, rawLabel, rawSymbol, rawRate] = text.split("|").map(part => part.trim());
@@ -4873,9 +4815,6 @@ async function handle(update) {
             const reserved = new Set(["USD", "SAR", "YER_NORTH", "YER_SOUTH"]);
             if (!/^[A-Z0-9_]{3,10}$/.test(code) || reserved.has(code) || !rawLabel || rawLabel.length > 32 || !rawSymbol || rawSymbol.length > 8 || !Number.isFinite(usdRate) || usdRate <= 0 || usdRate > 1e9)
                 return send(chatId, "البيانات غير صحيحة. أرسل: رمز العملة | اسم العملة | الرمز | عدد الوحدات مقابل دولار واحد. مثال: AED | درهم إماراتي | د.إ | 3.67", { inline_keyboard: [[{ text: "❌ إلغاء", callback_data: "currency_admin_cancel" }]] });
-            const currencySession = currencyAdminSessions.get(userId);
-            if (currencySession?.step === "edit" && code !== currencySession.code)
-                return send(chatId, `⚠️ رمز العملة لا يطابق العملة التي تعدّلها. استخدم الرمز ${currencySession.code}.`, { inline_keyboard: [[{ text: "❌ إلغاء", callback_data: "currency_admin_cancel" }]] });
             const existing = store.customCurrencies.find(item => String(item.code).toUpperCase() === code);
             const entry = { code, label: rawLabel, symbol: rawSymbol, usdRate };
             if (existing) Object.assign(existing, entry); else store.customCurrencies.push(entry);
@@ -5220,12 +5159,6 @@ async function handle(update) {
                     ? baseAmountFromCurrency(iraqPaymentUsdEquivalent(amount, selectedCurrency.code), normalizeCurrency({ code: "USD" }))
                     : baseAmountFromCurrency(amount, selectedCurrency);
                 rechargeSession.step = "payment_confirm";
-                if (rechargeSession.customPaymentId) {
-                    const customMethod = store.paymentMethods.find(item => item.id === rechargeSession.customPaymentId && item.active !== false);
-                    if (!customMethod) { rechargeSessions.delete(userId); return send(chatId, "⚠️ طريقة الدفع لم تعد متاحة. اختر طريقة أخرى من «شحن حسابك».", rechargeBackKeyboard); }
-                    rechargeSession.customPaymentName = customMethod.name;
-                    return send(chatId, `${customMethod.emoji || "💳"} <b>${escapeHtml(customMethod.name)}</b>\n\n💰 مبلغ الشحن: ${formatCurrency(amount, 4)} ${escapeHtml(selectedCurrency.symbol)}\n\n${escapeHtml(customMethod.details)}\n\nبعد التحويل اضغط «تم الدفع» ثم أرسل صورة أو ملف الإيصال. سيصل الطلب للإدارة للمراجعة، ولن يُضاف الرصيد قبل الموافقة.`, { inline_keyboard: [[{ text: "✅ تم الدفع (إرسال الإيصال)", callback_data: "custom_payment_paid" }], [{ text: "🔙 إلغاء الشحن", callback_data: "top_up" }]] });
-                }
                 if (rechargeSession.method === "binance") {
                     rechargeSession.destinations = paymentDestinations();
                     rechargeSession.createdAtMs = Date.now();
@@ -5273,12 +5206,12 @@ async function handle(update) {
                     : ["iraq_zain_cash", "iraq_mastercard"].includes(rechargeSession.method)
                         ? iraqPaymentCurrency(rechargeSession.currency?.code ?? "USD")
                         : normalizeCurrency(rechargeSession.currency ?? currentUser.currency);
-                const request = { id: (store.depositRequests.at(-1)?.id ?? 0) + 1, userId, amount: rechargeSession.amount, baseAmount: rechargeSession.baseAmount, currency: requestCurrency, method: rechargeSession.method ?? "kuraimi", paymentOption: rechargeSession.customPaymentName ?? (rechargeSession.method === "south_transfer" ? (southPaymentMethod?.accounts?.[rechargeSession.southAccountIndex]?.name ?? null) : null), status: "pending", createdAt: new Date().toISOString() };
+                const request = { id: (store.depositRequests.at(-1)?.id ?? 0) + 1, userId, amount: rechargeSession.amount, baseAmount: rechargeSession.baseAmount, currency: requestCurrency, method: rechargeSession.method ?? "kuraimi", paymentOption: rechargeSession.method === "south_transfer" ? (southPaymentMethod?.accounts?.[rechargeSession.southAccountIndex]?.name ?? null) : null, status: "pending", createdAt: new Date().toISOString() };
                 store.depositRequests.push(request);
                 rechargeSessions.delete(userId);
                 save();
                 await notifyDepositAdmin(request, message);
-                return send(chatId, `📨 تم استلام سند التحويل وإرساله للمراجعة.\n\n🧾 رقم الطلب: #${request.id}\n💰 المبلغ: ${formatNumber(request.amount, 4)}${request.currency.symbol}\n\n${request.paymentOption ? "سيُضاف الرصيد بعد موافقة الإدارة على الإيصال." : "سيُضاف الرصيد تلقائيًا بعملة حسابك بعد مطابقة المبلغ الظاهر في السند."}`, rechargeCancelKeyboard());
+                return send(chatId, `📨 تم استلام سند التحويل وإرساله للمراجعة.\n\n🧾 رقم الطلب: #${request.id}\n💰 المبلغ: ${formatNumber(request.amount, 4)}${request.currency.symbol}\n\nسيُضاف الرصيد تلقائيًا بعملة حسابك بعد مطابقة المبلغ الظاهر في السند.`, rechargeCancelKeyboard());
             }
         }
         if (/^\/emojiid(?:@[^\s]+)?$/i.test(text)) {
@@ -5850,17 +5783,6 @@ async function handle(update) {
                 auditServiceMargins();
                 save();
                 await send(chatId, `✅ تم ضبط نسبة ربحك على ${formatNumber(store.markupPercent, 2)}% لكل 1000 وحدة.\n\n📌 تم تحديث أسعار ${updated} خدمة مجلوبة فورًا.\n💰 سعر البيع = سعر المزوّد + النسبة.\n\n🔒 الأسعار المعدلة يدويًا لا تتغير.`, adminKeyboard);
-            }
-        }
-        else if (isAdmin(userId) && waitingForReferralPercent.has(userId)) {
-            const percent = Number(text.replace(",", "."));
-            if (!Number.isFinite(percent) || percent < 0 || percent > 100)
-                await send(chatId, "⚠️ أرسل نسبة صحيحة بين 0 و100، مثل: 2.5", adminKeyboard);
-            else {
-                store.referralPercent = Number(percent.toFixed(2));
-                waitingForReferralPercent.delete(userId);
-                save();
-                await send(chatId, `✅ تم ضبط عمولة رابط الدعوة على ${formatNumber(store.referralPercent, 2)}% من قيمة كل طلب مكتمل للمستخدم المدعو.`, adminKeyboard);
             }
         }
         else if (isAdmin(userId) && waitingForReward.has(userId)) {
@@ -7401,7 +7323,7 @@ async function handle(update) {
         const scopeLabel = scope => scope?.startsWith?.("platform_") ? `📁 خاص بـ${providerSectionLabel(scope.slice("platform_".length))}` : ({ rashq: "📣 خاص بالرشق", free_rashq: "🎁 خاص بالرشق المجاني", digital: "🎮 خاص بالألعاب والبطاقات والاشتراكات", ai_activation: "🧠 خاص بتفعيل الذكاء الاصطناعي", all: "🌐 شامل كل الأقسام" }[scope] ?? "🌐 شامل كل الأقسام");
         const rows = store.providers.flatMap(provider => {
             if (isDhruProvider(provider)) {
-                return [[{ text: `🔗 ${provider.name} #${provider.id} (DHRU)`, callback_data: `provider_info_${provider.id}` }], [{ text: scopeLabel(provider.scope), callback_data: `provider_scope_${provider.id}` }], [{ text: "🧪 فحص الاتصال", callback_data: `provider_test_${provider.id}` }, { text: "💰 تحديث الرصيد", callback_data: `provider_balance_${provider.id}` }], [{ text: "🔄 مزامنة الخدمات", callback_data: `provider_sync_${provider.id}` }, { text: "⚠️ حد تنبيه الرصيد", callback_data: `provider_alert_threshold_${provider.id}` }], [{ text: "🗑 حذف", callback_data: `provider_delete_${provider.id}` }]];
+                return [[{ text: `🔗 ${provider.name} #${provider.id} (DHRU)`, callback_data: `provider_info_${provider.id}` }], [{ text: scopeLabel(provider.scope), callback_data: `provider_scope_${provider.id}` }], [{ text: "🧪 فحص الاتصال", callback_data: `provider_test_${provider.id}` }, { text: "💰 تحديث الرصيد", callback_data: `provider_balance_${provider.id}` }, { text: "⚠️ حد تنبيه الرصيد", callback_data: `provider_alert_threshold_${provider.id}` }]];
             }
             const serviceOnly = provider.apiStyle === "megatec_basic" || /megatec-center\.com/i.test(provider.url ?? "");
             return serviceOnly
@@ -7867,7 +7789,7 @@ async function handle(update) {
     if (data === "currency")
         return editMessage(chatId, messageId, "💱 اختر العملة المطلوبة لحسابك:", currencyKeyboardForUser());
     if (data === "support_account_admin" && isAdmin(userId)) return editMessage(chatId, messageId, `👤 حساب الدعم\n\nالحساب الحالي: ${supportUsername ? `@${supportUsername}` : "غير محدد"}`, { inline_keyboard: [[{ text: "➕ إضافة أو تغيير حساب الدعم", callback_data: "support_account_set" }], [{ text: "🗑 حذف حساب الدعم", callback_data: "support_account_delete" }], [{ text: "🔙 لوحة الإدارة", callback_data: "admin_panel" }]] });
-    if (data === "support_account_set" && isAdmin(userId)) { supportAdminSessions.add(userId); return editMessage(chatId, messageId, "أرسل اسم مستخدم تيليجرام، مع @ أو بدونه. أرسل /cancel للإلغاء.", { inline_keyboard: [[{ text: "❌ إلغاء", callback_data: "support_account_cancel" }]] }); }
+    if (data === "support_account_set" && isAdmin(userId)) { supportAdminSessions.add(userId); return editMessage(chatId, messageId, "Send the Telegram username, with or without @. Send /cancel to stop.", { inline_keyboard: [[{ text: "❌ إلغاء", callback_data: "support_account_cancel" }]] }); }
     if (data === "support_account_delete" && isAdmin(userId)) { accessConfig.supportUsername = ""; supportUsername = ""; supportUrl = ""; writeFileSync(accessConfigPath, `${JSON.stringify(accessConfig, null, 2)}\n`, "utf8"); return editMessage(chatId, messageId, "تم حذف حساب الدعم.", { inline_keyboard: [[{ text: "🔙 لوحة الإدارة", callback_data: "admin_panel" }]] }); }
     if (data === "support_account_cancel" && isAdmin(userId)) { supportAdminSessions.delete(userId); return editMessage(chatId, messageId, "تم إلغاء تعديل حساب الدعم.", { inline_keyboard: [[{ text: "🔙 لوحة الإدارة", callback_data: "admin_panel" }]] }); }
     if (data === "currency_admin" && isAdmin(userId)) return editMessage(chatId, messageId, `💱 إدارة العملات وأسعار الصرف\n\nسعر الصرف: عدد وحدات العملة مقابل دولار أمريكي واحد.\nمثال: AED | درهم إماراتي | د.إ | 3.67\n\nعدد العملات المضافة: ${store.customCurrencies.length}`, customCurrenciesAdminKeyboard());
@@ -7876,37 +7798,7 @@ async function handle(update) {
         currencyAdminSessions.set(userId, { step: "add" });
         return editMessage(chatId, messageId, "أرسل سطرًا بهذا التنسيق:\n<code>CODE | اسم العملة | الرمز | الوحدات مقابل دولار</code>\nمثال: <code>AED | درهم إماراتي | د.إ | 3.67</code>", { inline_keyboard: [[{ text: "❌ إلغاء", callback_data: "currency_admin_cancel" }]] });
     }
-    if (data.startsWith("currency_admin_edit_") && isAdmin(userId)) {
-        const code = data.slice("currency_admin_edit_".length).toUpperCase();
-        const currency = store.customCurrencies.find(item => String(item.code).toUpperCase() === code);
-        if (!currency) return editMessage(chatId, messageId, "العملة غير موجودة.", customCurrenciesAdminKeyboard());
-        if (Number(chatId) !== Number(userId)) return editMessage(chatId, messageId, "افتح المحادثة الخاصة مع البوت لتعديل العملة.", customCurrenciesAdminKeyboard());
-        currencyAdminSessions.set(userId, { step: "edit", code });
-        return editMessage(chatId, messageId, `أرسل بيانات العملة الجديدة بهذا التنسيق:\n<code>${code} | اسم العملة | الرمز | الوحدات مقابل دولار</code>\n\nالسعر هو عدد وحدات العملة مقابل 1 دولار.`, { inline_keyboard: [[{ text: "❌ إلغاء", callback_data: "currency_admin_cancel" }]] });
-    }
     if (data === "currency_admin_cancel" && isAdmin(userId)) { currencyAdminSessions.delete(userId); return editMessage(chatId, messageId, "تم إلغاء تعديل العملة.", customCurrenciesAdminKeyboard()); }
-    if (data === "payment_methods_admin" && isAdmin(userId)) return editMessage(chatId, messageId, `🧾 إدارة طرق الدفع\n\nطرق الدفع المضافة: ${store.paymentMethods.length}\nأضف طريقة يدوية ليظهر اسمها للمستخدم داخل «شحن حسابك»، ثم أرسل تعليمات التحويل التي سيشاهدها.`, paymentMethodsAdminKeyboard());
-    if (data === "payment_method_add" && isAdmin(userId)) {
-        if (Number(chatId) !== Number(userId)) return editMessage(chatId, messageId, "افتح المحادثة الخاصة مع البوت لإضافة طريقة دفع.", paymentMethodsAdminKeyboard());
-        paymentMethodAdminSessions.set(userId, { mode: "add" });
-        return editMessage(chatId, messageId, "أرسل بيانات طريقة الدفع بهذا الشكل:\nاسم طريقة الدفع | تعليمات التحويل أو بيانات الحساب\n\nمثال: حوالة بنكية | حوّل المبلغ إلى الحساب 123456 ثم أرسل الإيصال للدعم.\nأرسل /cancel للإلغاء.", { inline_keyboard: [[{ text: "❌ إلغاء", callback_data: "payment_method_cancel" }]] });
-    }
-    if (data === "payment_method_cancel" && isAdmin(userId)) { paymentMethodAdminSessions.delete(userId); return editMessage(chatId, messageId, "تم إلغاء تعديل طريقة الدفع.", paymentMethodsAdminKeyboard()); }
-    if (data.startsWith("payment_method_edit_") && isAdmin(userId)) {
-        const id = Number(data.slice("payment_method_edit_".length));
-        const method = store.paymentMethods.find(item => item.id === id);
-        if (!method) return editMessage(chatId, messageId, "طريقة الدفع غير موجودة.", paymentMethodsAdminKeyboard());
-        if (Number(chatId) !== Number(userId)) return editMessage(chatId, messageId, "افتح المحادثة الخاصة مع البوت لتعديل طريقة الدفع.", paymentMethodsAdminKeyboard());
-        paymentMethodAdminSessions.set(userId, { mode: "edit", id });
-        return editMessage(chatId, messageId, `أرسل البيانات الجديدة بهذا الشكل:\nاسم طريقة الدفع | تعليمات التحويل أو بيانات الحساب\n\nالطريقة الحالية: ${escapeHtml(method.name)}\nأرسل /cancel للإلغاء.`, { inline_keyboard: [[{ text: "❌ إلغاء", callback_data: "payment_method_cancel" }]] });
-    }
-    if (data.startsWith("payment_method_delete_") && isAdmin(userId)) {
-        const id = Number(data.slice("payment_method_delete_".length));
-        const method = store.paymentMethods.find(item => item.id === id);
-        if (!method) return editMessage(chatId, messageId, "طريقة الدفع غير موجودة.", paymentMethodsAdminKeyboard());
-        store.paymentMethods = store.paymentMethods.filter(item => item.id !== id); save();
-        return editMessage(chatId, messageId, `🗑 تم حذف طريقة الدفع «${escapeHtml(method.name)}».`, paymentMethodsAdminKeyboard());
-    }
     if (data.startsWith("currency_admin_delete_") && isAdmin(userId)) {
         const code = data.slice("currency_admin_delete_".length).toUpperCase();
         const removed = store.customCurrencies.find(item => String(item.code).toUpperCase() === code);
@@ -8612,36 +8504,12 @@ async function handle(update) {
         const keyboard = method === "international" ? { inline_keyboard: [[{ text: `💬 تواصل مع الدعم @${supportUsername}`, url: supportUrl }], [{ text: "🔙 رجوع لطرق الشحن", callback_data: "top_up" }]] } : rechargeBackKeyboard;
         return editMessage(chatId, messageId, paymentMethodMessage(method), keyboard);
     }
-    const customPaymentMatch = /^pay_custom_(\d+)$/.exec(data);
-    if (customPaymentMatch) {
-        const method = store.paymentMethods.find(item => item.id === Number(customPaymentMatch[1]) && item.active !== false);
-        if (!method) return editMessage(chatId, messageId, "طريقة الدفع غير متاحة حاليًا.", rechargeKeyboard());
-        const currency = normalizeCurrency(getUser(userId).currency);
-        rechargeSessions.set(userId, { step: "amount", method: `custom_${method.id}`, customPaymentId: method.id, currency });
-        return editMessage(chatId, messageId, `${method.emoji || "💳"} <b>${escapeHtml(method.name)}</b>\n\nأرسل مبلغ الشحن بعملة ${escapeHtml(currency.label)}.\nالحد الأدنى: ${minimumRechargeLabel(currency)}.`, rechargeCancelKeyboard());
-    }
-    if (data === "custom_payment_paid") {
-        const session = rechargeSessions.get(userId);
-        if (!session?.customPaymentId || session.step !== "payment_confirm") return editMessage(chatId, messageId, "⚠️ انتهت جلسة الشحن. ابدأ من جديد من قسم «شحن حسابك».", rechargeBackKeyboard);
-        session.step = "receipt";
-        return editMessage(chatId, messageId, "🖼️ أرسل صورة أو ملف إيصال التحويل. سيراجعه المشرف قبل إضافة الرصيد.", rechargeCancelKeyboard());
-    }
     if (data.startsWith("pay_"))
         return editMessage(chatId, messageId, `💳︙تم اختيار طريقة الدفع: ${data.replace("pay_", "").toUpperCase()}\n\nأرسل المبلغ المطلوب شحنه إلى الدعم @${supportUsername}، وسيتم تزويدك بتفاصيل الدفع المناسبة.`, rechargeBackKeyboard);
     if (data === "referral_ad")
-        return editMessage(chatId, messageId, `🤖 أول وأفضل بوت في التليجرام لخدمات تعزيز و زيادة المتابعين والمشاهدات لجميع مواقع التواصل الإجتماعي 🌟🚀.\n\n⚡️ سريع 💰 مجاني 🚀 ضمان 🏆 جودة\n👁 جرب مجاناً الآن 👇.\n\n🔗︙رابط الدعوة: https://t.me/${botUsername}?start=PLUS-${userId}\n🎁︙مكافأة تسجيل كل شخص: ${referralRewardText(getUser(userId))}\n📈︙عمولة الطلبات المكتملة للمستخدمين المدعوين: ${formatNumber(store.referralPercent, 2)}%`, backKeyboard);
+        return editMessage(chatId, messageId, `🤖 أول وأفضل بوت في التليجرام لخدمات تعزيز و زيادة المتابعين والمشاهدات لجميع مواقع التواصل الإجتماعي 🌟🚀.\n\n⚡️ سريع 💰 مجاني 🚀 ضمان 🏆 جودة\n👁 جرب مجاناً الآن 👇.\n\n🔗︙رابط الدعوة: https://t.me/${botUsername}?start=PLUS-${userId}\n🎁︙احصل على ${referralRewardText(getUser(userId))} لكل شخص يدخل عبر رابطك ☑️`, backKeyboard);
     if (data === "reward_value" && isAdmin(userId))
         return editMessage(chatId, messageId, `📊 مكافأة الدعوة الحالية: $${formatNumber(store.rewardUsd, 2)}\n💱 تُحوّل حسب عملة حساب الداعي\n📌 الحد المسموح: من $0 إلى أقل من $1`, adminKeyboard);
-    if (data === "referral_percent_set" && isAdmin(userId)) {
-        waitingForReferralPercent.add(userId);
-        return editMessage(chatId, messageId, `📈 نسبة عمولة رابط الدعوة الحالية: ${formatNumber(store.referralPercent, 2)}%\n\nأرسل نسبة من 0 إلى 100. تُضاف العمولة إلى صاحب الرابط بعد اكتمال طلب المستخدم المدعو.`, { inline_keyboard: [[{ text: "❌ إلغاء", callback_data: "referral_percent_cancel" }]] });
-    }
-    if (data === "referral_percent_cancel" && isAdmin(userId)) { waitingForReferralPercent.delete(userId); return editMessage(chatId, messageId, "تم إلغاء تعديل نسبة عمولة الدعوات.", adminKeyboard); }
-    if (data === "referral_percent_delete" && isAdmin(userId)) {
-        store.referralPercent = 0;
-        save();
-        return editMessage(chatId, messageId, "✅ تم حذف نسبة عمولة الدعوات وإيقاف العمولة على الطلبات الجديدة.", adminKeyboard);
-    }
     if (data === "reward_set" && isAdmin(userId)) {
         waitingForReward.add(userId);
         return editMessage(chatId, messageId, "✏️ أرسل قيمة مكافأة الدعوة بالدولار فقط، من 0 إلى أقل من 1:\n\nمثال: 0.25\nولإيقاف قيمة المكافأة ارسل: 0", backKeyboard);
