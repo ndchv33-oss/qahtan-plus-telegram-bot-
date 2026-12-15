@@ -203,9 +203,39 @@ def home_markup(uid):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def category_icon(name, fallback="✨"):
+    """Pick a familiar icon for provider categories while preserving provider names."""
+    label = name.casefold()
+    icons = (
+        (("adobe",), "🅰️"), (("airtable",), "🗃️"), (("arize",), "🔺"),
+        (("autodesk",), "📐"), (("bolt",), "⚡"), (("canva",), "🎨"),
+        (("capcut",), "🎬"), (("chatgpt", "openai"), "🤖"), (("codex",), "💻"),
+        (("edu", "education"), "🎓"), (("elevenlabs",), "🔊"), (("email",), "✉️"),
+        (("figma",), "🎨"), (("gemini",), "♊"), (("grok",), "🧠"),
+        (("heygen",), "🎥"), (("jetbrains",), "🧰"), (("kimi", "deepseek"), "🌐"),
+        (("kling",), "🎞️"), (("linear",), "📈"), (("lovable",), "💜"),
+        (("office", "microsoft"), "🟦"), (("muse",), "🪄"), (("notion",), "📓"),
+        (("design", "video", "image"), "🎨"), (("productivity", "tools"), "⚡"),
+    )
+    for keywords, icon in icons:
+        if any(word in label for word in keywords):
+            return icon
+    return fallback if fallback and fallback != "🔹" else "✨"
+
+
 def category_markup(uid):
     with db() as con: categories = con.execute("SELECT * FROM categories ORDER BY id").fetchall()
-    rows = [[btn(f"{c['emoji']} {c['name']}", f"cat:{c['id']}")] for c in categories]
+    rows = []
+    for index in range(0, len(categories), 2):
+        pair = categories[index:index + 2]
+        row = []
+        for c in pair:
+            name = c["name"].strip()
+            if len(name) > 56:
+                name = name[:55].rstrip() + "…"
+            label = f"{category_icon(c['name'], c['emoji'])} {name}"
+            row.append(btn(label, f"cat:{c['id']}"))
+        rows.append(row)
     rows.append([btn(tr(uid, "back"), "home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
