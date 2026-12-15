@@ -67,6 +67,13 @@ TEXT = {
         "markup_done": "تم ضبط نسبة الربح على {markup:.1f}%.", "service_link_ask": "أرسل رابط الهدف كما هو. لا أقيّد نوع الرابط؛ يرسله البوت للمزوّد.",
         "service_quantity_ask": "أرسل الكمية كرقم صحيح بين {min} و{max}.", "service_quantity_bad": "الكمية خارج الحد المسموح ({min}–{max}). أرسل كمية صحيحة.",
         "service_field_ask": "أرسل قيمة الحقل من المزوّد: <b>{label}</b>",
+        "provider_checkout": "🛒 <b>تأكيد الطلب</b>\n\n{product}\nالكمية: <b>{quantity}</b>\nسعر الوحدة: <b>${unit_price:.4f}</b>\nالإجمالي: <b>${total:.2f}</b>\nرصيد المحفظة: <b>${balance:.2f}</b>\n\nاختر طريقة المتابعة.",
+        "provider_wallet_pay": "💰 الدفع من المحفظة",
+        "provider_topup": "➕ شحن المحفظة",
+        "provider_cancel": "✖️ إلغاء الطلب",
+        "provider_checkout_stale": "انتهت جلسة الطلب. اختر المنتج من جديد.",
+        "provider_checkout_cancelled": "أُلغي الطلب ولم يُخصم رصيدك.",
+        "provider_checkout_wait": "استخدم أزرار تأكيد الطلب أو إلغائه.",
         "service_order_ok": "تم قبول طلبك لدى المزوّد. رقم طلبك #{id}، رقم المزوّد: <code>{remote_id}</code>.",
         "service_order_fail": "لم يقبل المزوّد الطلب، ولم يُخصم رصيدك. السبب: {error}",
     },
@@ -103,6 +110,13 @@ TEXT = {
         "markup_done": "Markup set to {markup:.1f}%.", "service_link_ask": "Send the target link as provided. I do not restrict its format; it is sent to the provider.",
         "service_quantity_ask": "Send an integer quantity between {min} and {max}.", "service_quantity_bad": "Quantity is outside the allowed range ({min}–{max}). Send a valid quantity.",
         "service_field_ask": "Enter the provider field: <b>{label}</b>",
+        "provider_checkout": "🛒 <b>Confirm order</b>\n\n{product}\nQuantity: <b>{quantity}</b>\nUnit price: <b>${unit_price:.4f}</b>\nTotal: <b>${total:.2f}</b>\nWallet balance: <b>${balance:.2f}</b>\n\nChoose how to continue.",
+        "provider_wallet_pay": "💰 Pay from wallet",
+        "provider_topup": "➕ Top up wallet",
+        "provider_cancel": "✖️ Cancel order",
+        "provider_checkout_stale": "This order session expired. Select the product again.",
+        "provider_checkout_cancelled": "Order cancelled. No balance was charged.",
+        "provider_checkout_wait": "Use the confirm or cancel buttons to continue.",
         "service_order_ok": "The provider accepted your order. Order #{id}; provider order ID: <code>{remote_id}</code>.",
         "service_order_fail": "The provider did not accept the order. Your balance was not charged. Reason: {error}",
     },
@@ -224,7 +238,15 @@ def category_icon(name, fallback="✨"):
 
 
 def category_markup(uid):
-    with db() as con: categories = con.execute("SELECT * FROM categories ORDER BY id").fetchall()
+    query = """SELECT c.*,
+        (SELECT MIN(p.provider_id) FROM products p WHERE p.category_id=c.id AND p.active=1 AND p.provider_id IS NOT NULL) AS first_provider,
+        (SELECT MIN(p.provider_sort) FROM products p WHERE p.category_id=c.id AND p.active=1 AND p.provider_id=(
+            SELECT MIN(p2.provider_id) FROM products p2 WHERE p2.category_id=c.id AND p2.active=1 AND p2.provider_id IS NOT NULL
+        )) AS provider_order
+        FROM categories c
+        WHERE EXISTS (SELECT 1 FROM products p WHERE p.category_id=c.id AND p.active=1)
+        ORDER BY first_provider IS NULL, first_provider, provider_order, c.id"""
+    with db() as con: categories = con.execute(query).fetchall()
     rows = []
     for index in range(0, len(categories), 2):
         pair = categories[index:index + 2]
@@ -275,9 +297,19 @@ def products_markup(uid, cid):
     with db() as con: products = con.execute("SELECT * FROM products WHERE category_id=? AND active=1 ORDER BY COALESCE(provider_sort,id),id", (cid,)).fetchall()
     rows = []
     for p in products:
-        price_label = f"${p['price']:.4f}/1k" if p["provider_id"] else f"${p['price']:.2f}"
-        stock_label = "∞" if p["provider_id"] else str(p["stock"])
-        rows.append([btn(f"{p['name']} · {price_label} · 📦 {stock_label}", f"product:{p['id']}")])
+        if p["provider_id"]:
+            try: service = json.loads(p["provider_service_json"] or "{}")
+            except (TypeError, json.JSONDecodeError): service = {}
+            unit = provider_rate_unit(service)
+            price_label = f"${p['price']:.2f}" if unit == 1 else f"${p['price']:.4f}/1k"
+            stock = service.get("stock", service.get("available"))
+            stock_label = str(stock) if stock is not None else "∞"
+            icon = category_icon(p["name"])
+        else:
+            price_label = f"${p['price']:.2f}"
+            stock_label = str(p["stock"])
+            icon = "🛒"
+        rows.append([btn(f"{icon} {p['name']} · {price_label} · 📦 {stock_label}", f"product:{p['id']}")])
     rows.append([btn(tr(uid, "back"), "shop")])
     return InlineKeyboardMarkup(inline_keyboard=rows), products
 
@@ -317,20 +349,123 @@ def provider_count():
 def provider_custom_fields(product):
     try: service = json.loads(product["provider_service_json"] or "{}")
     except (TypeError, json.JSONDecodeError): return []
-    raw = service.get("fields", service.get("parameters", []))
-    if isinstance(raw, dict): raw = [{"name": key, "label": value.get("label", key) if isinstance(value, dict) else key} for key, value in raw.items()]
+    raw = next((service[key] for key in ("order_fields", "input_fields", "custom_fields", "fields", "parameters") if key in service), None)
+    if raw is None: return []
+    if isinstance(raw, dict):
+        raw = [{"name": key, **(value if isinstance(value, dict) else {"label": value})} for key, value in raw.items()]
     if isinstance(raw, str): raw = [part.strip() for part in raw.split(",") if part.strip()]
     if not isinstance(raw, list): return []
     fields = []
-    for item in raw[:20]:
-        if isinstance(item, str): key, label = item.strip(), item.strip()
+    for item in raw[:32]:
+        if isinstance(item, str):
+            key, label, kind, options = item.strip(), item.strip(), "text", []
         elif isinstance(item, dict):
             key = str(item.get("key") or item.get("name") or item.get("id") or "").strip()
             label = str(item.get("label") or item.get("title") or key).strip()
+            kind = str(item.get("type") or item.get("input_type") or "text").strip().lower()
+            options = item.get("options") or item.get("choices") or []
         else: continue
-        if key and key.lower() not in {"key", "action", "service", "link", "quantity"}:
-            fields.append({"key": key, "label": label[:80]})
+        if key and key.lower() not in {"key", "action", "service"}:
+            if not isinstance(options, list): options = []
+            fields.append({"key": key, "label": label[:80], "type": kind[:32], "options": [str(x)[:80] for x in options[:20]]})
     return fields
+
+
+def provider_rate_unit(service):
+    value = service.get("rate_per") or service.get("billing_unit")
+    if value not in (None, ""):
+        try: return max(1, int(value))
+        except (TypeError, ValueError): pass
+    # Stock based digital goods are priced per item; standard panel services are per 1,000.
+    return 1 if "stock" in service or "available" in service else 1000
+
+
+def provider_order_fields(product):
+    """Use the provider's declared form order; fall back to the common panel contract."""
+    try: service = json.loads(product["provider_service_json"] or "{}")
+    except (TypeError, json.JSONDecodeError): service = {}
+    schema_present = any(key in service for key in ("order_fields", "input_fields", "custom_fields", "fields", "parameters"))
+    fields = provider_custom_fields(product)
+    if schema_present:
+        return fields
+    min_q, max_q = product["min_quantity"], product["max_quantity"]
+    quantity_label = "Quantity"
+    if min_q is not None and max_q is not None:
+        quantity_label = f"Quantity ({min_q}–{max_q})"
+    elif min_q is not None:
+        quantity_label = f"Quantity (min {min_q})"
+    elif max_q is not None:
+        quantity_label = f"Quantity (max {max_q})"
+    quantity_field = {"key": "quantity", "label": quantity_label, "type": "number", "options": []}
+    if "stock" in service or "available" in service:
+        return [quantity_field]
+    return [{"key": "link", "label": "Target link", "type": "url", "options": []}, quantity_field]
+
+
+def provider_field_prompt(uid, field):
+    label = field["label"]
+    if field.get("options"):
+        label += " · " + " / ".join(field["options"])
+    return tr(uid, "service_field_ask", label=html.escape(label))
+
+
+def provider_quantity_and_cost(product, order_fields):
+    try: service = json.loads(product["provider_service_json"] or "{}")
+    except (TypeError, json.JSONDecodeError): service = {}
+    quantity_key = next((key for key in order_fields if str(key).casefold() in {"quantity", "amount", "count", "units"}), None)
+    try: quantity = max(1, int(order_fields[quantity_key])) if quantity_key else 1
+    except (TypeError, ValueError): quantity = 1
+    unit = provider_rate_unit(service)
+    cost = round(product["price"] * quantity / unit, 2) if quantity_key else round(product["price"], 2)
+    return quantity, max(cost, 0.01)
+
+
+async def show_provider_checkout(message: Message, user, product, order_fields):
+    quantity, cost = provider_quantity_and_cost(product, order_fields)
+    with db() as con:
+        con.execute("UPDATE users SET awaiting='provider_checkout',awaiting_product_id=?,awaiting_link=NULL,awaiting_data=? WHERE id=?",
+                    (product["id"], json.dumps({"values": order_fields}, ensure_ascii=False), user["id"]))
+    user = get_user(user["id"])
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [btn(tr(user["id"], "provider_wallet_pay"), "providerpay:wallet")],
+        [btn(tr(user["id"], "provider_topup"), "topup")],
+        [btn(tr(user["id"], "provider_cancel"), "providerpay:cancel")],
+    ])
+    try: service = json.loads(product["provider_service_json"] or "{}")
+    except (TypeError, json.JSONDecodeError): service = {}
+    rate_unit = provider_rate_unit(service)
+    has_quantity = any(str(key).casefold() in {"quantity", "amount", "count", "units"} for key in order_fields)
+    unit_price = product["price"] / rate_unit if has_quantity else product["price"]
+    await message.answer(tr(user["id"], "provider_checkout", product=html.escape(product["name"]), quantity=quantity,
+                           unit_price=unit_price, total=cost, balance=user["balance"]), reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("providerpay:"))
+async def provider_payment(callback: CallbackQuery, bot: Bot):
+    uid = callback.from_user.id
+    choice = callback.data.split(":", 1)[1]
+    user = get_user(uid)
+    if not user or user["awaiting"] != "provider_checkout" or not user["awaiting_product_id"]:
+        await callback.answer(tr(uid, "provider_checkout_stale"), show_alert=True); return
+    if choice == "cancel":
+        with db() as con:
+            con.execute("UPDATE users SET awaiting=NULL,awaiting_product_id=NULL,awaiting_data=NULL WHERE id=?", (uid,))
+        await callback.message.edit_text(tr(uid, "provider_checkout_cancelled"), reply_markup=home_markup(uid))
+        await callback.answer(); return
+    if choice != "wallet":
+        await callback.answer(tr(uid, "invalid"), show_alert=True); return
+    with db() as con:
+        product = con.execute("SELECT * FROM products WHERE id=? AND active=1", (user["awaiting_product_id"],)).fetchone()
+    try: values = json.loads(user["awaiting_data"] or "{}").get("values", {})
+    except (json.JSONDecodeError, AttributeError): values = {}
+    if not product:
+        await callback.answer(tr(uid, "provider_checkout_stale"), show_alert=True); return
+    _, cost = provider_quantity_and_cost(product, values)
+    if user["balance"] < cost:
+        await callback.answer(tr(uid, "no_balance"), show_alert=True); return
+    await callback.answer()
+    await callback.message.edit_text("⏳ " + tr(uid, "provider_syncing"))
+    await submit_provider_order(callback.message, bot, user, product, values)
 
 
 def admin_callback(callback):
@@ -388,6 +523,7 @@ async def provider_actions(callback: CallbackQuery, bot: Bot):
             imported = 0
             markup = markup_percent()
             with db() as con:
+                con.execute("UPDATE products SET active=0 WHERE provider_id=?", (pid,))
                 for sort_order, item in enumerate(services):
                     remote_id = item.get("service", item.get("id"))
                     name = item.get("name")
@@ -397,17 +533,22 @@ async def provider_actions(callback: CallbackQuery, bot: Bot):
                     cat_name = str(item.get("category") or p["name"])[:80]
                     con.execute("INSERT OR IGNORE INTO categories(name,emoji) VALUES(?, '🔹')", (cat_name,))
                     cat_id = con.execute("SELECT id FROM categories WHERE name=?", (cat_name,)).fetchone()["id"]
-                    try: min_q = max(1, int(item.get("min", 1)))
-                    except (TypeError, ValueError): min_q = 1
-                    try: max_q = max(min_q, int(item.get("max", 1000000)))
-                    except (TypeError, ValueError): max_q = 1000000
+                    try: min_q = int(item["min"]) if item.get("min") not in (None, "") else None
+                    except (TypeError, ValueError): min_q = None
+                    try: max_q = int(item["max"]) if item.get("max") not in (None, "") else None
+                    except (TypeError, ValueError): max_q = None
                     sell_rate = rate * (1 + markup / 100)
                     details = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
-                    description = f"Provider: {p['name']} · {item.get('type', 'service')} · ${sell_rate:.4f} per 1,000 · min {min_q}, max {max_q}"
+                    description = item.get("description", item.get("desc", ""))
+                    if isinstance(description, dict): description = description.get("text", description.get("description", json.dumps(description, ensure_ascii=False)))
+                    description = str(description or "")
+                    stock = item.get("stock", item.get("available"))
+                    try: stock = max(0, int(stock)) if stock not in (None, "") else 999999
+                    except (TypeError, ValueError): stock = 999999
                     con.execute("""INSERT INTO products(category_id,name,description,price,stock,provider_id,remote_service_id,provider_rate,min_quantity,max_quantity,provider_sort,provider_service_json)
-                        VALUES(?,?,?,?,999999,?,?,?,?,?,?,?)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(provider_id,remote_service_id) DO UPDATE SET category_id=excluded.category_id,name=excluded.name,description=excluded.description,price=excluded.price,provider_rate=excluded.provider_rate,min_quantity=excluded.min_quantity,max_quantity=excluded.max_quantity,provider_sort=excluded.provider_sort,provider_service_json=excluded.provider_service_json,active=1""",
-                        (cat_id, str(name)[:160], description, sell_rate, pid, str(remote_id), rate, min_q, max_q, sort_order, details))
+                        (cat_id, str(name)[:160], description, sell_rate, stock, pid, str(remote_id), rate, min_q, max_q, sort_order, details))
                     imported += 1
             await callback.message.edit_text(tr(callback.from_user.id, "provider_sync_done", count=imported, new=imported, markup=markup), reply_markup=provider_detail_markup(callback.from_user.id, pid))
         except Exception as exc:
@@ -445,6 +586,42 @@ async def category(callback: CallbackQuery):
     await callback.message.edit_text(text, reply_markup=markup); await callback.answer()
 
 
+def provider_product_details(product):
+    try: service = json.loads(product["provider_service_json"] or "{}")
+    except (TypeError, json.JSONDecodeError): service = {}
+    price = f"${product['price']:.2f}"
+    if provider_rate_unit(service) != 1: price += " / 1,000"
+    lines = [f"<b>{html.escape(product['name'])}</b>", f"💵 Price: <b>{price}</b>"]
+    stock = service.get("stock", service.get("available"))
+    if stock is not None:
+        lines.append(f"📦 Stock: {html.escape(str(stock))}")
+    for key, label in (("warranty", "Warranty"), ("validity", "Validity"), ("average_time", "Average time"), ("avg_time", "Average time")):
+        value = service.get(key)
+        if value not in (None, "", False): lines.append(f"🛡 {label}: {html.escape(str(value))}")
+    if product["min_quantity"] is not None or product["max_quantity"] is not None:
+        limits = "–".join(str(value) if value is not None else "…" for value in (product["min_quantity"], product["max_quantity"]))
+        lines.append(f"🔢 Quantity: {limits}")
+    description = product["description"] or service.get("description") or service.get("desc")
+    if isinstance(description, dict): description = description.get("text", description.get("description", ""))
+    if description:
+        lines.extend(("", "💧 <b>Description:</b>", html.escape(str(description)[:2800])))
+    known = {"name", "service", "id", "category", "rate", "price", "description", "desc", "min", "max", "stock", "available", "type", "rate_per", "billing_unit", "fields", "parameters", "input_fields", "custom_fields", "order_fields"}
+    extra = [(key, value) for key, value in service.items() if key not in known and value not in (None, "", False)]
+    for key, value in extra:
+        if isinstance(value, (dict, list)): value = json.dumps(value, ensure_ascii=False)
+        lines.append(f"{html.escape(str(key).replace('_', ' ').title())}: {html.escape(str(value)[:160])}")
+    order_fields = provider_custom_fields(product)
+    if order_fields:
+        labels = "، ".join(field["label"] for field in order_fields)
+    elif not any(key in service for key in ("order_fields", "input_fields", "custom_fields", "fields", "parameters")):
+        labels = "Target link، Quantity"
+    else:
+        labels = ""
+    if labels:
+        lines.extend(("", f"🧾 Order details: {html.escape(labels)}"))
+    return "\n".join(lines)
+
+
 @dp.callback_query(F.data.startswith("product:"))
 async def product(callback: CallbackQuery):
     pid = int(callback.data.split(":", 1)[1])
@@ -453,8 +630,7 @@ async def product(callback: CallbackQuery):
         await callback.answer("Unavailable", show_alert=True); return
     markup = InlineKeyboardMarkup(inline_keyboard=[[btn(tr(callback.from_user.id, "buy"), f"buy:{pid}")], [btn(tr(callback.from_user.id, "back"), f"cat:{p['category_id']}")]])
     if p["provider_id"]:
-        min_q = p["min_quantity"] or 1; max_q = p["max_quantity"] or 1000000
-        body = f"<b>{html.escape(p['name'])}</b>\n\n{html.escape(p['description'])}\n\n💵 ${p['price']:.4f} / 1,000\n📦 Quantity: {min_q}–{max_q}"
+        body = provider_product_details(p)
     else:
         body = tr(callback.from_user.id, "product", name=html.escape(p["name"]), description=html.escape(p["description"]), price=p["price"], stock=p["stock"])
     await callback.message.edit_text(body, reply_markup=markup)
@@ -466,15 +642,18 @@ async def buy(callback: CallbackQuery, bot: Bot):
     pid = int(callback.data.split(":", 1)[1]); uid = callback.from_user.id
     with db() as con:
         p = con.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
-        if p and p["provider_id"]:
-            con.execute("UPDATE users SET awaiting='order_link',awaiting_product_id=?,awaiting_link=NULL WHERE id=?", (pid, uid))
-            link_prompt = tr(uid, "service_link_ask")
-            await callback.message.answer(link_prompt)
-            await callback.answer()
-            return
         u = con.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
         if not p:
             await callback.answer(tr(uid, "no_stock"), show_alert=True); return
+        if p["provider_id"]:
+            fields = provider_order_fields(p)
+            if not fields:
+                await show_provider_checkout(callback.message, u, p, {})
+                await callback.answer(); return
+            state = {"fields": fields, "index": 0, "values": {}}
+            con.execute("UPDATE users SET awaiting='service_field',awaiting_product_id=?,awaiting_link=NULL,awaiting_data=? WHERE id=?", (pid, json.dumps(state, ensure_ascii=False), uid))
+            await callback.message.answer(provider_field_prompt(uid, fields[0]))
+            await callback.answer(); return
         if not u or u["balance"] < p["price"]:
             await callback.answer(tr(uid, "no_balance"), show_alert=True); return
         reserved = con.execute("UPDATE products SET stock=stock-1 WHERE id=? AND stock>0", (pid,))
@@ -617,11 +796,11 @@ async def admin_commands(message: Message):
     await handle_admin_command(message)
 
 
-async def submit_provider_order(message: Message, bot: Bot, user, product, quantity: int, extra_fields=None):
-    uid = message.from_user.id
-    cost = round(product["price"] * quantity / 1000, 2)
-    if cost <= 0: cost = 0.01
-    link = user["awaiting_link"] or ""
+async def submit_provider_order(message: Message, bot: Bot, user, product, order_fields=None):
+    uid = user["id"]
+    order_fields = order_fields or {}
+    quantity, cost = provider_quantity_and_cost(product, order_fields)
+    link = next((str(order_fields[key]) for key in ("link", "url", "target") if order_fields.get(key) is not None), "")
     now = datetime.now(timezone.utc).isoformat()
     with db() as con:
         charged = con.execute("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", (cost, uid, cost))
@@ -634,7 +813,7 @@ async def submit_provider_order(message: Message, bot: Bot, user, product, quant
         provider = con.execute("SELECT * FROM providers WHERE id=?", (product["provider_id"],)).fetchone()
     try:
         token = decrypt_secret(provider["encrypted_token"])
-        remote_id = await asyncio.to_thread(submit_order, provider["api_url"], token, product["remote_service_id"], link, quantity, extra_fields)
+        remote_id = await asyncio.to_thread(submit_order, provider["api_url"], token, product["remote_service_id"], order_fields)
         with db() as con: con.execute("UPDATE orders SET status='processing',provider_order_id=? WHERE id=?", (remote_id, order_id))
         await message.answer(tr(uid, "service_order_ok", id=order_id, remote_id=html.escape(remote_id)), reply_markup=home_markup(uid))
         for admin in ADMIN_IDS:
@@ -696,57 +875,66 @@ async def incoming_text(message: Message, bot: Bot):
             con.execute("UPDATE products SET price=provider_rate*(1+?/100.0) WHERE provider_id IS NOT NULL", (value,))
             con.execute("UPDATE users SET awaiting=NULL WHERE id=?", (uid,))
         await message.answer(tr(uid, "markup_done", markup=value), reply_markup=admin_markup()); return
-    if mode == "order_link":
-        with db() as con:
-            p = con.execute("SELECT * FROM products WHERE id=? AND active=1", (user["awaiting_product_id"],)).fetchone()
-            if not p:
-                con.execute("UPDATE users SET awaiting=NULL,awaiting_product_id=NULL,awaiting_link=NULL WHERE id=?", (uid,))
-                await message.answer(tr(uid, "empty")); return
-            fields = provider_custom_fields(p)
-            if fields:
-                state = {"fields": fields, "index": 0, "values": {}}
-                con.execute("UPDATE users SET awaiting='service_field',awaiting_link=?,awaiting_data=? WHERE id=?", (text, json.dumps(state, ensure_ascii=False), uid))
-            else:
-                con.execute("UPDATE users SET awaiting='order_quantity',awaiting_link=?,awaiting_data=NULL WHERE id=?", (text, uid))
-        if fields:
-            await message.answer(tr(uid, "service_field_ask", label=html.escape(fields[0]["label"]))); return
-        await message.answer(tr(uid, "service_quantity_ask", min=p["min_quantity"] or 1, max=p["max_quantity"] or 1000000)); return
+    if mode == "order_link":  # Finish an order started before the provider-driven form update.
+        with db() as con: p = con.execute("SELECT * FROM products WHERE id=? AND active=1", (user["awaiting_product_id"],)).fetchone()
+        if not p:
+            with db() as con: con.execute("UPDATE users SET awaiting=NULL,awaiting_product_id=NULL WHERE id=?", (uid,))
+            await message.answer(tr(uid, "empty")); return
+        fields = provider_order_fields(p)
+        state = {"fields": fields, "index": 0, "values": {"link": text}}
+        if fields and fields[0]["key"].lower() == "link": state["index"] = 1
+        if not fields:
+            await show_provider_checkout(message, user, p, state["values"]); return
+        if state["index"] >= len(fields):
+            await show_provider_checkout(message, user, p, state["values"]); return
+        with db() as con: con.execute("UPDATE users SET awaiting='service_field',awaiting_link=NULL,awaiting_data=? WHERE id=?", (json.dumps(state, ensure_ascii=False), uid))
+        await message.answer(provider_field_prompt(uid, fields[state["index"]])); return
     if mode == "service_field":
         try: state = json.loads(user["awaiting_data"] or "{}")
         except json.JSONDecodeError: state = {}
         fields = state.get("fields", []); index = int(state.get("index", 0)); values = state.get("values", {})
-        if index >= len(fields):
-            with db() as con: con.execute("UPDATE users SET awaiting='order_quantity' WHERE id=?", (uid,))
-            with db() as con: p = con.execute("SELECT min_quantity,max_quantity FROM products WHERE id=?", (user["awaiting_product_id"],)).fetchone()
-            if p: await message.answer(tr(uid, "service_quantity_ask", min=p["min_quantity"] or 1, max=p["max_quantity"] or 1000000))
-            return
-        values[fields[index]["key"]] = text
+        with db() as con: p = con.execute("SELECT * FROM products WHERE id=? AND active=1", (user["awaiting_product_id"],)).fetchone()
+        if not p or index >= len(fields):
+            with db() as con: con.execute("UPDATE users SET awaiting=NULL,awaiting_product_id=NULL,awaiting_data=NULL WHERE id=?", (uid,))
+            await message.answer(tr(uid, "empty")); return
+        field = fields[index]
+        key = field["key"]
+        is_quantity = key.casefold() in {"quantity", "amount", "count", "units"}
+        if is_quantity:
+            try: quantity = int(text)
+            except ValueError:
+                await message.answer(tr(uid, "service_quantity_ask", min=p["min_quantity"] or "…", max=p["max_quantity"] or "…")); return
+            if p["min_quantity"] is not None and quantity < p["min_quantity"]:
+                await message.answer(tr(uid, "service_quantity_bad", min=p["min_quantity"], max=p["max_quantity"] or "∞")); return
+            if p["max_quantity"] is not None and quantity > p["max_quantity"]:
+                await message.answer(tr(uid, "service_quantity_bad", min=p["min_quantity"] or "…", max=p["max_quantity"])); return
+        options = field.get("options") or []
+        if options and text not in options:
+            await message.answer(tr(uid, "service_field_ask", label=html.escape(field["label"] + " · " + " / ".join(options)))); return
+        values[key] = text
         index += 1
         state["values"] = values; state["index"] = index
         if index < len(fields):
             with db() as con: con.execute("UPDATE users SET awaiting_data=? WHERE id=?", (json.dumps(state, ensure_ascii=False), uid))
-            await message.answer(tr(uid, "service_field_ask", label=html.escape(fields[index]["label"]))); return
-        with db() as con:
-            con.execute("UPDATE users SET awaiting='order_quantity',awaiting_data=? WHERE id=?", (json.dumps(state, ensure_ascii=False), uid))
-            p = con.execute("SELECT min_quantity,max_quantity FROM products WHERE id=?", (user["awaiting_product_id"],)).fetchone()
-        if p: await message.answer(tr(uid, "service_quantity_ask", min=p["min_quantity"] or 1, max=p["max_quantity"] or 1000000))
-        return
+            next_field = fields[index]
+            await message.answer(provider_field_prompt(uid, next_field)); return
+        await show_provider_checkout(message, user, p, values); return
+    if mode == "provider_checkout":
+        await message.answer(tr(uid, "provider_checkout_wait")); return
     if mode == "order_quantity":
         try: quantity = int(text)
         except ValueError:
             p = None
             with db() as con: p = con.execute("SELECT min_quantity,max_quantity FROM products WHERE id=?", (user["awaiting_product_id"],)).fetchone()
-            if p: await message.answer(tr(uid, "service_quantity_ask", min=p["min_quantity"] or 1, max=p["max_quantity"] or 1000000))
+            if p: await message.answer(tr(uid, "service_quantity_ask", min=p["min_quantity"] or "…", max=p["max_quantity"] or "…"))
             return
         with db() as con: p = con.execute("SELECT * FROM products WHERE id=? AND active=1", (user["awaiting_product_id"],)).fetchone()
         if not p:
             await message.answer(tr(uid, "empty")); return
-        min_q = p["min_quantity"] or 1; max_q = p["max_quantity"] or 1000000
-        if not min_q <= quantity <= max_q:
-            await message.answer(tr(uid, "service_quantity_bad", min=min_q, max=max_q)); return
         try: extra_fields = json.loads(user["awaiting_data"] or "{}").get("values", {})
         except (json.JSONDecodeError, AttributeError): extra_fields = {}
-        await submit_provider_order(message, bot, user, p, quantity, extra_fields); return
+        extra_fields.update({"link": user["awaiting_link"] or "", "quantity": quantity})
+        await submit_provider_order(message, bot, user, p, extra_fields); return
     if mode not in (None, "topup", "support", "supplier"):
         with db() as con: con.execute("UPDATE users SET awaiting=NULL WHERE id=?", (uid,))
     # A number is accepted as a top-up amount when the wallet flow is active.
@@ -760,7 +948,7 @@ async def incoming_text(message: Message, bot: Bot):
     if amount is not None and mode in (None, "topup"):
         with db() as con:
             con.execute("INSERT INTO requests(user_id,kind,amount,created_at) VALUES(?,'topup',?,?)", (uid, amount, datetime.now(timezone.utc).isoformat()))
-            con.execute("UPDATE users SET awaiting=NULL WHERE id=?", (uid,))
+            con.execute("UPDATE users SET awaiting=CASE WHEN awaiting_product_id IS NOT NULL AND awaiting_data IS NOT NULL THEN 'provider_checkout' ELSE NULL END WHERE id=?", (uid,))
         await message.answer(tr(uid, "topup_sent"))
         for admin in ADMIN_IDS:
             try: await bot.send_message(admin, tr(uid, "topup_notice", uid=uid, amount=amount))
