@@ -69,6 +69,13 @@ def fetch_services(api_url: str, token: str):
     return [service for service in result if isinstance(service, dict)]
 
 
+def fetch_balance(api_url: str, token: str):
+    result = _post(api_url, {"key": token, "action": "balance"})
+    if not isinstance(result, dict) or result.get("balance") is None:
+        raise ValueError("Provider did not return a balance in the standard panel format.")
+    return {"balance": result["balance"], "currency": result.get("currency", "")}
+
+
 def submit_order(api_url: str, token: str, service_id: str, order_fields=None):
     fields = {"key": token, "action": "add", "service": service_id}
     for name, value in (order_fields or {}).items():
