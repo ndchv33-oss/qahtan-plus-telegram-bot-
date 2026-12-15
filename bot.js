@@ -8663,8 +8663,42 @@ async function answerAssistantText(chatId, userId, text) {
         return send(chatId, "⚠️ تعذر الاتصال بمساعد Gemini الآن. حاول مرة أخرى بعد قليل.");
     }
 }
-async function main() { const me = await call("getMe"); if (!me.ok)
-    throw new Error(me.description ?? "Telegram authentication failed"); botUsername = me.result?.username ?? ""; for (const commandRequest of buildOwnerOnlyCommandRequests(OWNER_ID, userBotCommands, ownerOnlyBotCommands, newUsersChatId)) { const commandResult = await call("setMyCommands", commandRequest); if (!commandResult.ok) console.warn(`Telegram commands setup failed (${commandRequest.scope.type}):`, commandResult.description ?? "unknown error"); } await call("deleteWebhook", { drop_pending_updates: true }); console.log("Telegram bot connected with referrals, commands, and Inline Keyboard."); if (!newUsersChatId) console.warn("New-user notifications have no Telegram chat ID; the invite URL cannot receive messages. Owner must run /setnewuserschannel inside the target group, then /testnewuserschannel."); auditServiceMargins(); await syncAllProviders(); void checkAllProviderHealth(); await syncPendingOrders(); const syncIntervalMs = Math.max(60_000, Number(process.env.PROVIDER_SYNC_INTERVAL_MS ?? 600_000)); const healthIntervalMs = Math.max(300_000, Number(process.env.PROVIDER_HEALTH_CHECK_INTERVAL_MS ?? 600_000)); const orderCheckIntervalMs = Math.max(30_000, Number(process.env.ORDER_STATUS_CHECK_INTERVAL_MS ?? 120_000)); setInterval(() => { void syncAllProviders(); }, syncIntervalMs); setInterval(() => { void checkAllProviderHealth(); }, healthIntervalMs); setInterval(() => { void syncPendingOrders(); }, orderCheckIntervalMs); while (true) {
+async function main() {
+    let me;
+    let lastConnectionError;
+    for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+            me = await call("getMe");
+            if (me.ok) break;
+            lastConnectionError = new Error(me.description ?? "Telegram authentication failed");
+        } catch (error) { lastConnectionError = error; }
+        if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
+    }
+    if (!me?.ok) throw new Error(lastConnectionError instanceof Error ? lastConnectionError.message : "Telegram authentication failed");
+    botUsername = me.result?.username ?? "";
+    for (const commandRequest of buildOwnerOnlyCommandRequests(OWNER_ID, userBotCommands, ownerOnlyBotCommands, newUsersChatId)) {
+        try {
+            const commandResult = await call("setMyCommands", commandRequest);
+            if (!commandResult.ok) console.warn(`Telegram commands setup failed (${commandRequest.scope.type}):`, commandResult.description ?? "unknown error");
+        } catch (error) { console.warn(`Telegram command setup temporarily failed (${commandRequest.scope.type}):`, error instanceof Error ? error.message : "network error"); }
+    }
+    try {
+        const webhookResult = await call("deleteWebhook", { drop_pending_updates: true });
+        if (!webhookResult.ok) console.warn("Could not clear Telegram webhook before polling:", webhookResult.description ?? "unknown error");
+    } catch (error) { console.warn("Could not clear Telegram webhook before polling:", error instanceof Error ? error.message : "network error"); }
+    console.log("Telegram bot connected with referrals, commands, and Inline Keyboard.");
+    if (!newUsersChatId) console.warn("New-user notifications have no Telegram chat ID; the invite URL cannot receive messages. Owner must run /setnewuserschannel inside the target group, then /testnewuserschannel.");
+    auditServiceMargins();
+    try { await syncAllProviders(); } catch (error) { console.warn("Initial provider sync failed; the bot will retry in the background:", error instanceof Error ? error.message : "network error"); }
+    void checkAllProviderHealth().catch(error => console.warn("Initial provider health check failed:", error instanceof Error ? error.message : "network error"));
+    try { await syncPendingOrders(); } catch (error) { console.warn("Initial order refresh failed; the bot will retry:", error instanceof Error ? error.message : "network error"); }
+    const syncIntervalMs = Math.max(60_000, Number(process.env.PROVIDER_SYNC_INTERVAL_MS ?? 600_000));
+    const healthIntervalMs = Math.max(300_000, Number(process.env.PROVIDER_HEALTH_CHECK_INTERVAL_MS ?? 600_000));
+    const orderCheckIntervalMs = Math.max(30_000, Number(process.env.ORDER_STATUS_CHECK_INTERVAL_MS ?? 120_000));
+    setInterval(() => { void syncAllProviders().catch(error => console.warn("Background provider sync failed:", error instanceof Error ? error.message : "network error")); }, syncIntervalMs);
+    setInterval(() => { void checkAllProviderHealth().catch(error => console.warn("Background provider health check failed:", error instanceof Error ? error.message : "network error")); }, healthIntervalMs);
+    setInterval(() => { void syncPendingOrders().catch(error => console.warn("Background order refresh failed:", error instanceof Error ? error.message : "network error")); }, orderCheckIntervalMs);
+    while (true) {
     try {
         const result = await call("getUpdates", { offset, timeout: 25, allowed_updates: ["message", "callback_query"] });
         if (!result.ok)
