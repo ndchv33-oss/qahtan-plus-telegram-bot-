@@ -196,6 +196,7 @@ let waitingForMarkup = new Set();
 let waitingForGameMarkup = new Set();
 let waitingForDigitalMarkup = new Set();
 let waitingForAiMarkup = new Set();
+let waitingForReferralPercent = new Set();
 let waitingForBroadcast = new Set();
 const transferSessions = new Map();
 const assistantTextSessions = new Set();
@@ -235,7 +236,7 @@ const interactiveSessionStores = [
     manualStockDeleteSessions, manualAiServiceDeleteSessions, providerSessions,
     orderSessions, accountAdminSessions, adminLookupSessions, adminManagementSessions, resellerApiAdminSessions,
     toolAdminSessions, freeToolAdminSessions, toolPurchaseSessions, mandatorySubscriptionSessions, rechargeSessions, depositAmountReviewSessions, contestEntrySessions, contestAdminSessions,
-    waitingForReward, waitingForMarkup, waitingForGameMarkup, waitingForDigitalMarkup,
+    waitingForReward, waitingForMarkup, waitingForGameMarkup, waitingForDigitalMarkup, waitingForReferralPercent,
     waitingForAiMarkup, waitingForBroadcast, geminiCredentialSessions, assistantTextSessions,
     ordersChannelInputSessions, ordersChannelMessageSessions, currencyAdminSessions, supportAdminSessions, activationChannelInputSessions,
 ];
@@ -246,7 +247,7 @@ const storeBackupPath = `${storePath}.bak`;
 const configuredStoreBackupIntervalMs = Number(process.env.STORE_BACKUP_INTERVAL_MS ?? 600_000);
 const STORE_BACKUP_INTERVAL_MS = Number.isFinite(configuredStoreBackupIntervalMs) ? Math.max(60_000, configuredStoreBackupIntervalMs) : 600_000;
 let lastStoreBackupAt = 0;
-const initialStore = { schemaVersion: 2, adminIds: [], users: {}, reward: 0, rewardUsd: 0.10, markupPercent: 0, gameMarkupPercent: 0, digitalMarkupPercent: 0, aiMarkupPercent: 0, providerPriceOnlyInitialized: true, giftCards: {}, services: [], providers: [], tools: [], freeTools: [], toolOrders: [], paymentMethods: [], requiredChannels: [], mandatorySubscriptionEnabled: false, mandatorySubscriptionTitle: "🔒︙اشتراك إجباري", mandatorySubscriptionText: "⚠️︙عذراً، لا يمكنك استخدام البوت إلا بعد الاشتراك في القنوات التالية:", mandatoryJoinButtonText: "📢 انضم إلى", mandatoryVerifyButtonText: "✅ تحقق من الاشتراك", mainMenuSections: {}, orders: [], balanceLogs: [], depositRequests: [], adminStatsResetAt: "", adminStatsResetUserCount: 0, southPaymentMethod: null, binancePaymentDestinations: {}, contest: { active: false, title: "قحطان بلاس", prizeText: "", channelId: "", channelUrl: "", participants: [], voters: {} } };
+const initialStore = { schemaVersion: 2, adminIds: [], users: {}, reward: 0, rewardUsd: 0.10, referralPercent: 0, markupPercent: 0, gameMarkupPercent: 0, digitalMarkupPercent: 0, aiMarkupPercent: 0, providerPriceOnlyInitialized: true, giftCards: {}, services: [], providers: [], tools: [], freeTools: [], toolOrders: [], paymentMethods: [], requiredChannels: [], mandatorySubscriptionEnabled: false, mandatorySubscriptionTitle: "🔒︙اشتراك إجباري", mandatorySubscriptionText: "⚠️︙عذراً، لا يمكنك استخدام البوت إلا بعد الاشتراك في القنوات التالية:", mandatoryJoinButtonText: "📢 انضم إلى", mandatoryVerifyButtonText: "✅ تحقق من الاشتراك", mainMenuSections: {}, orders: [], balanceLogs: [], depositRequests: [], adminStatsResetAt: "", adminStatsResetUserCount: 0, southPaymentMethod: null, binancePaymentDestinations: {}, contest: { active: false, title: "قحطان بلاس", prizeText: "", channelId: "", channelUrl: "", participants: [], voters: {} } };
 // أسعار الصرف مطلوبة أثناء إعادة حساب أسعار الخدمات عند تحميل قاعدة البيانات.
 const SOUTH_YER_PER_USD = 1600;
 const NORTH_YER_PER_USD = 538;
@@ -276,6 +277,7 @@ function loadStore() {
 }
 let store = loadStore();
 hydrateProviderCredentials(store.providers, token);
+store.referralPercent = Number.isFinite(Number(store.referralPercent)) ? Math.min(100, Math.max(0, Number(store.referralPercent))) : 0;
 store.adminIds = Array.isArray(store.adminIds) ? store.adminIds.map(Number).filter(id => Number.isSafeInteger(id) && id > 0 && id !== OWNER_ID) : [];
 store.buttonLabels ??= {};
 store.buttonIcons ??= {};
@@ -2135,6 +2137,7 @@ const adminKeyboard = { inline_keyboard: [
         [{ text: "➕ زيادة المكافأة", callback_data: "reward_up" }, { text: "➖ تخفيض المكافأة", callback_data: "reward_down" }],
         [{ text: "✏️ تحديد قيمة المكافأة", callback_data: "reward_set" }],
         [{ text: "📊 قيمة المكافأة الحالية", callback_data: "reward_value" }],
+        [{ text: `📈 نسبة عمولة الدعوات: ${formatNumber(store.referralPercent, 2)}%`, callback_data: "referral_percent_set" }, { text: "🗑 حذف النسبة", callback_data: "referral_percent_delete" }],
         [{ text: "🔛 تشغيل البوت", callback_data: "maintenance_on" }, { text: "⏸️ إيقاف مؤقت", callback_data: "maintenance_off" }],
         [{ text: "📢 إرسال إشعار عام", callback_data: "broadcast_start" }],
         [{ text: "📈 تحديد زيادة أسعار الرشق", callback_data: "markup_set" }, { text: "📊 نسبة الرشق الحالية", callback_data: "markup_value" }],
@@ -3850,12 +3853,35 @@ function orderStatusText(order, service) {
     const orderPrice = `${formatCurrency(displayAmount(order.cost, user), 4)}${currencySymbol}`;
     return completed ? `✅︙تم اكتمال طلبك بنجاح 💙\n━━━━━━━━━━━━━━━━━━━━━\n📦︙رقم الطلب : #${order.id}\n📂︙القسم : ${escapeHtml(platformName)}\n🛒︙الخدمة : ${serviceName}\n🔗︙الرابط : [ ${safeLink} ]\n🔢︙الكمية : ${order.quantity}\n💰︙السعر الكلي : ${orderPrice}\n📊︙تم التنفيذ : ${done}\n⏳︙المتبقي : ${remains}\n📌︙الحالة : ✅️ مكتمل\n⏰︙الوقت : 🗓️ ${time}\n━━━━━━━━━━━━━━━━━━━━━\n🎉︙تم تنفيذ طلبك بالكامل بنجاح\n💙︙شكرًا لاستخدامك خدماتنا` : `✅︙تم تنفيذ الطلب بنجاح!\n\n♻️︙الخدمة: ${serviceName}\n📦︙الكمية: ${order.quantity}\n💰︙السعر الكلي: ${orderPrice}\n🧾︙رقم الطلب: ${order.id}\n🔗︙الرابط: ${safeLink}\n\n🏷︙العدد المطلوب: ${order.quantity}\n📊︙العدد المكتمل: ${done}\n🅿️︙العدد المتبقي: ${remains}\n🔘︙الحالة: ${escapeHtml(String(order.status))}⏳`;
 }
+async function creditReferralCommissionForOrder(order) {
+    if (!order || order.referralCommissionSettledAt) return 0;
+    const purchaser = getUser(order.userId);
+    const inviterId = Number(purchaser.invitedBy ?? 0);
+    const percent = Math.min(100, Math.max(0, Number(store.referralPercent) || 0));
+    const amount = inviterId > 0 && inviterId !== Number(order.userId) ? roundMoney(Math.max(0, Number(order.cost) || 0) * percent / 100) : 0;
+    order.referralCommissionSettledAt = new Date().toISOString();
+    order.referralCommissionPercent = percent;
+    order.referralCommissionAmount = amount;
+    if (amount > 0) {
+        const inviter = getUser(inviterId);
+        inviter.balance = roundMoney(Number(inviter.balance ?? 0) + amount);
+        inviter.earnings = roundMoney(Number(inviter.earnings ?? 0) + amount);
+        logBalance(inviterId, amount, "credit", `عمولة إحالة ${percent}% من الطلب #${order.id}`, OWNER_ID);
+    }
+    save();
+    if (amount > 0) {
+        const inviter = getUser(inviterId);
+        await sendNotice(inviterId, `🎉 تمت إضافة عمولة إحالة من طلب مكتمل.\n\n📦 الطلب: #${order.id}\n📈 النسبة: ${formatNumber(percent, 2)}%\n💰 العمولة: ${formatCurrency(displayAmount(amount, inviter), 4)} ${normalizeCurrency(inviter.currency).symbol}`);
+    }
+    return amount;
+}
 async function notifyCompletedOrderOnce(order, service) {
     if (order.completedNotifiedAt) {
         await notifyOrderChannelStatusOnce(order, service);
         return;
     }
     order.completedAt ??= new Date().toISOString();
+    await creditReferralCommissionForOrder(order);
     order.completedNotifiedAt = new Date().toISOString();
     save();
     await sendNotice(order.userId, orderStatusText(order, service));
@@ -4049,7 +4075,7 @@ async function sendAdminMenu(chatId) {
     const previousMessageId = lastAdminMenuMessage.get(chatId);
     if (previousMessageId)
         await call("deleteMessage", { chat_id: chatId, message_id: previousMessageId });
-    const result = await send(chatId, `🛠 لوحة التحكم المخفية\n\nمكافأة الدعوة الحالية: $${formatNumber(store.rewardUsd, 2)}\nعدد الخدمات: ${store.services.length}`, adminKeyboard);
+    const result = await send(chatId, `🛠 لوحة التحكم\n\nمكافأة تسجيل الدعوة: $${formatNumber(store.rewardUsd, 2)}\nعمولة الطلبات المكتملة: ${formatNumber(store.referralPercent, 2)}%\nعدد الخدمات: ${store.services.length}`, adminKeyboard);
     if (result.ok && result.result?.message_id)
         lastAdminMenuMessage.set(chatId, Number(result.result.message_id));
     return result;
@@ -4171,7 +4197,7 @@ function referralLeaderboardText() {
     const badges = ["🥇", "🥈", "🥉", "🏅", "🏅"];
     return top.map((entry, index) => `${badges[index]}: (${entry.referrals}) -> ${entry.userId}`).join("\n");
 }
-function referralMessage(id) { const user = getUser(id); const currency = normalizeCurrency(user.currency); const link = `https://t.me/${botUsername}?start=PLUS-${id}`; return `🔗 <b>رابط الدعوة الخاص بك</b>\n\n<code>${link}</code>\n\nشارك الرابط مع أصدقائك. عدد المستخدمين الذين دعوتهم: ${user.referrals}\nأرباح الدعوات: ${formatCurrency(displayAmount(user.earnings, user), 4)} ${currency.symbol}\nمكافأة كل دعوة: $${formatNumber(store.rewardUsd, 2)}`; }
+function referralMessage(id) { const user = getUser(id); const currency = normalizeCurrency(user.currency); const link = `https://t.me/${botUsername}?start=PLUS-${id}`; return `🔗 <b>رابط الدعوة الخاص بك</b>\n\n<code>${link}</code>\n\nشارك الرابط مع أصدقائك. عدد المستخدمين الذين دعوتهم: ${user.referrals}\nأرباح الدعوات: ${formatCurrency(displayAmount(user.earnings, user), 4)} ${currency.symbol}\nمكافأة التسجيل: $${formatNumber(store.rewardUsd, 2)}\nعمولة الطلبات المكتملة: ${formatNumber(store.referralPercent, 2)}%`; }
 const providerFieldLabels = {
     player_id: "أيدي اللاعب في اللعبة",
     zone_id: "الزون ID",
@@ -5824,6 +5850,17 @@ async function handle(update) {
                 auditServiceMargins();
                 save();
                 await send(chatId, `✅ تم ضبط نسبة ربحك على ${formatNumber(store.markupPercent, 2)}% لكل 1000 وحدة.\n\n📌 تم تحديث أسعار ${updated} خدمة مجلوبة فورًا.\n💰 سعر البيع = سعر المزوّد + النسبة.\n\n🔒 الأسعار المعدلة يدويًا لا تتغير.`, adminKeyboard);
+            }
+        }
+        else if (isAdmin(userId) && waitingForReferralPercent.has(userId)) {
+            const percent = Number(text.replace(",", "."));
+            if (!Number.isFinite(percent) || percent < 0 || percent > 100)
+                await send(chatId, "⚠️ أرسل نسبة صحيحة بين 0 و100، مثل: 2.5", adminKeyboard);
+            else {
+                store.referralPercent = Number(percent.toFixed(2));
+                waitingForReferralPercent.delete(userId);
+                save();
+                await send(chatId, `✅ تم ضبط عمولة رابط الدعوة على ${formatNumber(store.referralPercent, 2)}% من قيمة كل طلب مكتمل للمستخدم المدعو.`, adminKeyboard);
             }
         }
         else if (isAdmin(userId) && waitingForReward.has(userId)) {
@@ -8592,9 +8629,19 @@ async function handle(update) {
     if (data.startsWith("pay_"))
         return editMessage(chatId, messageId, `💳︙تم اختيار طريقة الدفع: ${data.replace("pay_", "").toUpperCase()}\n\nأرسل المبلغ المطلوب شحنه إلى الدعم @${supportUsername}، وسيتم تزويدك بتفاصيل الدفع المناسبة.`, rechargeBackKeyboard);
     if (data === "referral_ad")
-        return editMessage(chatId, messageId, `🤖 أول وأفضل بوت في التليجرام لخدمات تعزيز و زيادة المتابعين والمشاهدات لجميع مواقع التواصل الإجتماعي 🌟🚀.\n\n⚡️ سريع 💰 مجاني 🚀 ضمان 🏆 جودة\n👁 جرب مجاناً الآن 👇.\n\n🔗︙رابط الدعوة: https://t.me/${botUsername}?start=PLUS-${userId}\n🎁︙احصل على ${referralRewardText(getUser(userId))} لكل شخص يدخل عبر رابطك ☑️`, backKeyboard);
+        return editMessage(chatId, messageId, `🤖 أول وأفضل بوت في التليجرام لخدمات تعزيز و زيادة المتابعين والمشاهدات لجميع مواقع التواصل الإجتماعي 🌟🚀.\n\n⚡️ سريع 💰 مجاني 🚀 ضمان 🏆 جودة\n👁 جرب مجاناً الآن 👇.\n\n🔗︙رابط الدعوة: https://t.me/${botUsername}?start=PLUS-${userId}\n🎁︙مكافأة تسجيل كل شخص: ${referralRewardText(getUser(userId))}\n📈︙عمولة الطلبات المكتملة للمستخدمين المدعوين: ${formatNumber(store.referralPercent, 2)}%`, backKeyboard);
     if (data === "reward_value" && isAdmin(userId))
         return editMessage(chatId, messageId, `📊 مكافأة الدعوة الحالية: $${formatNumber(store.rewardUsd, 2)}\n💱 تُحوّل حسب عملة حساب الداعي\n📌 الحد المسموح: من $0 إلى أقل من $1`, adminKeyboard);
+    if (data === "referral_percent_set" && isAdmin(userId)) {
+        waitingForReferralPercent.add(userId);
+        return editMessage(chatId, messageId, `📈 نسبة عمولة رابط الدعوة الحالية: ${formatNumber(store.referralPercent, 2)}%\n\nأرسل نسبة من 0 إلى 100. تُضاف العمولة إلى صاحب الرابط بعد اكتمال طلب المستخدم المدعو.`, { inline_keyboard: [[{ text: "❌ إلغاء", callback_data: "referral_percent_cancel" }]] });
+    }
+    if (data === "referral_percent_cancel" && isAdmin(userId)) { waitingForReferralPercent.delete(userId); return editMessage(chatId, messageId, "تم إلغاء تعديل نسبة عمولة الدعوات.", adminKeyboard); }
+    if (data === "referral_percent_delete" && isAdmin(userId)) {
+        store.referralPercent = 0;
+        save();
+        return editMessage(chatId, messageId, "✅ تم حذف نسبة عمولة الدعوات وإيقاف العمولة على الطلبات الجديدة.", adminKeyboard);
+    }
     if (data === "reward_set" && isAdmin(userId)) {
         waitingForReward.add(userId);
         return editMessage(chatId, messageId, "✏️ أرسل قيمة مكافأة الدعوة بالدولار فقط، من 0 إلى أقل من 1:\n\nمثال: 0.25\nولإيقاف قيمة المكافأة ارسل: 0", backKeyboard);
