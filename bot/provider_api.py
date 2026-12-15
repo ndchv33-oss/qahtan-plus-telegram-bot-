@@ -69,11 +69,11 @@ def fetch_services(api_url: str, token: str):
     return [service for service in result if isinstance(service, dict)]
 
 
-def submit_order(api_url: str, token: str, service_id: str, link: str, quantity: int, extra_fields=None):
-    fields = {"key": token, "action": "add", "service": service_id, "link": link, "quantity": str(quantity)}
-    for name, value in (extra_fields or {}).items():
-        if name not in {"key", "action", "service", "link", "quantity"}:
-            fields[name] = value
+def submit_order(api_url: str, token: str, service_id: str, order_fields=None):
+    fields = {"key": token, "action": "add", "service": service_id}
+    for name, value in (order_fields or {}).items():
+        if name not in {"key", "action", "service"} and value is not None:
+            fields[name] = str(value)
     result = _post(api_url, fields)
     if not isinstance(result, dict):
         raise ValueError("Provider returned an unexpected order response.")
