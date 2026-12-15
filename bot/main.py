@@ -15,9 +15,10 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
+from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from dotenv import load_dotenv
-from provider_api import decrypt_secret, encrypt_secret, fetch_services, submit_order, validate_api_url
+from provider_api import decrypt_secret, encrypt_secret, fetch_balance, fetch_services, submit_order, validate_api_url
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -33,6 +34,30 @@ STORE_TITLE = os.getenv("STORE_TITLE", "Qahtan Plus Store")
 logging.basicConfig(level=logging.INFO)
 dp = Dispatcher()
 
+
+class StoreAccessMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        user = data.get("event_from_user")
+        if not user or user.id in ADMIN_IDS:
+            return await handler(event, data)
+        with db() as con:
+            row = con.execute("SELECT banned FROM users WHERE id=?", (user.id,)).fetchone()
+            state = con.execute("SELECT value FROM settings WHERE key='bot_active'").fetchone()
+        if row and row["banned"]:
+            text = "تم تقييد حسابك من استخدام المتجر."
+        elif state and state["value"] == "0":
+            text = "المتجر متوقف مؤقتًا. حاول لاحقًا."
+        else:
+            return await handler(event, data)
+        if isinstance(event, Update) and event.callback_query:
+            await event.callback_query.answer(text, show_alert=True)
+        elif isinstance(event, Update) and event.message:
+            await event.message.answer(text)
+        return None
+
+
+dp.update.outer_middleware(StoreAccessMiddleware())
+
 TEXT = {
     "ar": {
         "welcome": "👋 أهلًا بك في <b>{store}</b>\n\nاختر من القائمة للمتابعة.",
@@ -47,7 +72,7 @@ TEXT = {
         "pending": "قيد المراجعة", "processing": "قيد التنفيذ", "approved": "مكتمل", "cancelled": "ملغي", "buy_pending": "سُجّل طلبك #{id} للمراجعة. ستصلك رسالة عند تحديث حالته.",
         "no_stock": "المنتج غير متوفر حاليًا.", "no_balance": "رصيدك غير كافٍ. اشحن المحفظة أولًا.",
         "profile_text": "👤 <b>ملفك الشخصي</b>\nالاسم: {name}\nالمعرّف: <code>{uid}</code>\n💰 الرصيد: <b>${balance:.2f}</b>",
-        "ref_text": "شارك رابطك مع أصدقائك:\n<code>{link}</code>\n\nنظام المكافآت يحتاج ضبط نسبته من إعدادات البوت.",
+        "ref_text": "شارك رابطك مع أصدقائك:\n<code>{link}</code>\n\nتحصل على رصيد إحالة بنسبة {percent:.1f}% من الطلبات المؤهلة.",
         "api_text": "🔗 واجهة API\nتُفعّل مفاتيح API من لوحة الإدارة بعد ربط المزود. لا ترسل مفاتيحك السرية في المحادثة.",
         "support_text": "💬 للدعم، اكتب رسالتك هنا وسنحوّلها للمشرف.", "support_sent": "وصلت رسالتك للدعم.",
         "supplier_text": "🤝 أرسل تفاصيل خدماتك أو منتجاتك، وسنحوّل طلبك لفريق المتجر.", "supplier_sent": "تم إرسال طلبك للمراجعة.",
@@ -58,6 +83,22 @@ TEXT = {
         "topup_notice": "طلب شحن من المستخدم {uid}: ${amount:.2f}", "support_notice": "رسالة دعم من المستخدم {uid}:\n{text}",
         "supplier_notice": "طلب مورّد من المستخدم {uid}:\n{text}", "user_notice": "تم تحديث طلبك #{id}: {status}",
         "admin_panel": "⚙️ <b>لوحة الإدارة</b>\nنسبة الربح الحالية: <b>{markup:.1f}%</b>\nالمزوّدون: <b>{providers}</b>",
+        "admin_users": "👤 إدارة مستخدم / رصيد", "admin_broadcast": "📣 رسالة للمستخدمين", "admin_bot_toggle": "⏸ إيقاف البوت", "admin_bot_start": "▶️ تشغيل البوت",
+        "admin_payments": "💳 طرق الدفع", "admin_referral": "🔗 نسبة الإحالة", "admin_ui": "🎛️ تخصيص أسماء الأزرار",
+        "user_id_ask": "أرسل ID المستخدم لإدارة الرصيد أو الحظر.", "user_not_found": "لم أجد مستخدمًا بهذا المعرّف.",
+        "user_action": "اختر الإجراء للمستخدم <code>{uid}</code> · رصيده ${balance:.2f} · حالة الحظر: {banned}.",
+        "user_banned": "محظور", "user_active": "نشط", "user_add": "➕ إضافة رصيد", "user_deduct": "➖ خصم رصيد",
+        "user_withdraw": "📤 سحب كامل الرصيد", "user_ban": "🚫 حظر", "user_unban": "✅ فك الحظر", "amount_ask": "أرسل المبلغ بالدولار.",
+        "user_balance_done": "تم تحديث الرصيد إلى ${balance:.2f}.", "user_ban_done": "تم تحديث حالة الحظر.",
+        "broadcast_ask": "أرسل نص الرسالة التي تريد إرسالها لجميع مستخدمي البوت. لن تُرسل قبل تأكيدك.",
+        "broadcast_confirm": "هل تريد إرسال هذه الرسالة إلى {count} مستخدم؟", "broadcast_sent": "أُرسلت الرسالة إلى {sent} مستخدم، وتعذر إرسالها إلى {failed}.",
+        "bot_state": "حالة البوت: {state}", "bot_on": "يعمل", "bot_off": "متوقف مؤقتًا", "referral_ask": "أرسل نسبة الإحالة من 0 إلى 100.",
+        "referral_done": "تم ضبط نسبة الإحالة على {percent:.1f}%.", "payment_empty": "لا توجد طرق دفع مضافة.",
+        "payment_add": "➕ إضافة طريقة دفع", "payment_edit": "✏️ تعديل", "payment_delete": "🗑 حذف", "payment_name_ask": "أرسل اسم طريقة الدفع.",
+        "payment_details_ask": "أرسل تعليمات الدفع أو رابط الدفع. ستظهر للمستخدم قبل مراجعة الإدارة.", "payment_saved": "تم حفظ طريقة الدفع.",
+        "payment_deleted": "تم حذف طريقة الدفع.", "payment_confirm": "هذه تعليمات الدفع فقط. أرسل إثبات الدفع للدعم لإكمال الطلب.",
+        "ui_labels_text": "تيليجرام لا يتيح تغيير ألوان أزرار البوت. لتغيير النص أرسل المفتاح|الاسم الجديد. أمثلة المفاتيح: shop، wallet، buy، back، provider:sync، provider:check، provider:balance، provider:delete، admin:users.",
+        "ui_label_saved": "تم تحديث نص الزر.",
         "providers": "🔌 المزوّدون", "add_provider": "➕ إضافة مزوّد", "markup": "💹 تعديل الربح", "sync": "🔄 جلب الخدمات",
         "provider_empty": "ما أضفت مزوّدًا بعد.", "provider_name_ask": "أرسل اسم المزوّد.", "provider_url_ask": "أرسل رابط API العام بـ HTTPS. يقبل المسارات ومعاملات الرابط.",
         "provider_token_ask": "أرسل توكن API. سأحذفه من المحادثة بعد استلامه وأحفظه مشفّرًا محليًا.", "provider_added": "تمت إضافة المزوّد. استخدم زر جلب الخدمات لمزامنة الكتالوج.",
@@ -90,7 +131,7 @@ TEXT = {
         "pending": "Pending review", "processing": "Processing", "approved": "Complete", "cancelled": "Cancelled", "buy_pending": "Order #{id} was submitted for review. We will message you when it is updated.",
         "no_stock": "This product is currently out of stock.", "no_balance": "Insufficient balance. Top up your wallet first.",
         "profile_text": "👤 <b>Your profile</b>\nName: {name}\nID: <code>{uid}</code>\n💰 Balance: <b>${balance:.2f}</b>",
-        "ref_text": "Share your link with friends:\n<code>{link}</code>\n\nReferral rewards need to be configured by the store admin.",
+        "ref_text": "Share your link with friends:\n<code>{link}</code>\n\nEarn {percent:.1f}% referral credit on eligible orders.",
         "api_text": "🔗 API access\nAPI keys can be enabled by the admin after a provider is connected. Never send secret keys in chat.",
         "support_text": "💬 Send your support message here and we will forward it to the admin.", "support_sent": "Your message was sent to support.",
         "supplier_text": "🤝 Send details about your products or services and we will forward your supplier request.", "supplier_sent": "Your request was sent for review.",
@@ -101,6 +142,22 @@ TEXT = {
         "topup_notice": "Top-up request from user {uid}: ${amount:.2f}", "support_notice": "Support message from user {uid}:\n{text}",
         "supplier_notice": "Supplier request from user {uid}:\n{text}", "user_notice": "Your order #{id} was updated: {status}",
         "admin_panel": "⚙️ <b>Admin panel</b>\nCurrent markup: <b>{markup:.1f}%</b>\nProviders: <b>{providers}</b>",
+        "admin_users": "👤 Manage user / balance", "admin_broadcast": "📣 Broadcast", "admin_bot_toggle": "⏸ Stop bot", "admin_bot_start": "▶️ Start bot",
+        "admin_payments": "💳 Payment methods", "admin_referral": "🔗 Referral rate", "admin_ui": "🎛️ Customize button labels",
+        "user_id_ask": "Send the Telegram user ID to manage.", "user_not_found": "No user was found with that ID.",
+        "user_action": "Choose an action for <code>{uid}</code> · balance ${balance:.2f} · ban status: {banned}.",
+        "user_banned": "banned", "user_active": "active", "user_add": "➕ Add balance", "user_deduct": "➖ Deduct balance",
+        "user_withdraw": "📤 Withdraw full balance", "user_ban": "🚫 Ban", "user_unban": "✅ Unban", "amount_ask": "Send the amount in USD.",
+        "user_balance_done": "Balance updated to ${balance:.2f}.", "user_ban_done": "Ban status updated.",
+        "broadcast_ask": "Send the message to broadcast to all bot users. It will not be sent until you confirm.",
+        "broadcast_confirm": "Send this message to {count} users?", "broadcast_sent": "Sent to {sent} users; failed for {failed}.",
+        "bot_state": "Bot status: {state}", "bot_on": "running", "bot_off": "paused", "referral_ask": "Send the referral rate from 0 to 100.",
+        "referral_done": "Referral rate set to {percent:.1f}%.", "payment_empty": "No payment methods have been added.",
+        "payment_add": "➕ Add payment method", "payment_edit": "✏️ Edit", "payment_delete": "🗑 Delete", "payment_name_ask": "Send the payment method name.",
+        "payment_details_ask": "Send payment instructions or a payment URL. Payments will be manually reviewed.", "payment_saved": "Payment method saved.",
+        "payment_deleted": "Payment method deleted.", "payment_confirm": "These are payment instructions only. Send proof of payment to support to complete the order.",
+        "ui_labels_text": "Telegram does not let bots change button colors. Send button-key|new label. Examples: shop, wallet, buy, back, provider:sync, provider:check, provider:balance, provider:delete, admin:users.",
+        "ui_label_saved": "Button label updated.",
         "providers": "🔌 Providers", "add_provider": "➕ Add provider", "markup": "💹 Set markup", "sync": "🔄 Sync services",
         "provider_empty": "No providers added yet.", "provider_name_ask": "Send the provider name.", "provider_url_ask": "Send a public HTTPS API URL. Paths and query parameters are supported.",
         "provider_token_ask": "Send the provider API token. I will delete this message after receiving it and store it encrypted locally.", "provider_added": "Provider added. Use the sync button to import its catalog.",
@@ -145,14 +202,18 @@ def init_db():
             con.execute("ALTER TABLE users ADD COLUMN awaiting TEXT")
         for col, typ in (("awaiting_product_id", "INTEGER"), ("awaiting_link", "TEXT"), ("awaiting_data", "TEXT")):
             if col not in user_cols: con.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
+        if "banned" not in user_cols: con.execute("ALTER TABLE users ADD COLUMN banned INTEGER NOT NULL DEFAULT 0")
         product_cols = {r["name"] for r in con.execute("PRAGMA table_info(products)")}
         for col, typ in (("provider_id", "INTEGER"), ("remote_service_id", "TEXT"), ("provider_rate", "REAL"), ("min_quantity", "INTEGER"), ("max_quantity", "INTEGER"), ("provider_sort", "INTEGER"), ("provider_service_json", "TEXT")):
             if col not in product_cols: con.execute(f"ALTER TABLE products ADD COLUMN {col} {typ}")
         con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_products_provider_service ON products(provider_id,remote_service_id)")
         order_cols = {r["name"] for r in con.execute("PRAGMA table_info(orders)")}
-        for col, typ in (("quantity", "INTEGER NOT NULL DEFAULT 1"), ("target_link", "TEXT"), ("provider_order_id", "TEXT")):
+        for col, typ in (("quantity", "INTEGER NOT NULL DEFAULT 1"), ("target_link", "TEXT"), ("provider_order_id", "TEXT"), ("referral_paid", "INTEGER NOT NULL DEFAULT 0")):
             if col not in order_cols: con.execute(f"ALTER TABLE orders ADD COLUMN {col} {typ}")
         con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('markup_percent','20')")
+        con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('referral_percent','2')")
+        con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('bot_active','1')")
+        con.execute("CREATE TABLE IF NOT EXISTS payment_methods (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, details TEXT NOT NULL)")
         if not con.execute("SELECT 1 FROM categories LIMIT 1").fetchone():
             categories = [("ChatGPT", "🤖"), ("Design & video", "🎨"), ("Productivity", "⚡"), ("Education", "🎓"), ("Email & tools", "✉️")]
             con.executemany("INSERT INTO categories(name,emoji) VALUES(?,?)", categories)
@@ -186,13 +247,37 @@ def ensure_user(user, referrer=None):
         return con.execute("SELECT * FROM users WHERE id=?", (user.id,)).fetchone()
 
 
+def pay_referral_commission(con, order_id):
+    order = con.execute("SELECT o.*,u.referrer FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=?", (order_id,)).fetchone()
+    if not order or order["referral_paid"]:
+        return
+    percent = con.execute("SELECT value FROM settings WHERE key='referral_percent'").fetchone()
+    amount = round(order["price"] * (float(percent["value"]) if percent else 0) / 100, 2)
+    if order["referrer"] and amount > 0:
+        con.execute("UPDATE users SET balance=balance+? WHERE id=?", (amount, order["referrer"]))
+    con.execute("UPDATE orders SET referral_paid=1 WHERE id=?", (order_id,))
+
+
 def tr(uid, key, **values):
     user = get_user(uid)
     lang = user["lang"] if user else "ar"
-    return TEXT.get(lang, TEXT["ar"])[key].format(**values)
+    text = TEXT.get(lang, TEXT["ar"])[key]
+    if key in {"shop", "wallet", "orders", "profile", "refer", "api", "support", "language", "supplier"}:
+        with db() as con:
+            custom = con.execute("SELECT value FROM settings WHERE key=?", (f"button_label:{key}",)).fetchone()
+        if custom and custom["value"]: text = custom["value"]
+    return text.format(**values)
 
 
 def btn(text, data=None, url=None):
+    if data:
+        parts = data.split(":")
+        if parts[:2] in (["admin", "user"], ["admin", "payment"], ["admin", "broadcast"]): key = ":".join(parts[:3])
+        elif parts[0] == "provider": key = ":".join(parts[:2])
+        elif parts[0] == "admin": key = data
+        else: key = parts[0]
+        with db() as con: override = con.execute("SELECT value FROM settings WHERE key=?", (f"button_label:{key}",)).fetchone()
+        if override and override["value"]: text = override["value"]
     return InlineKeyboardButton(text=text, callback_data=data, url=url)
 
 
@@ -271,9 +356,17 @@ def markup_percent():
 def admin_markup():
     with db() as con:
         count = con.execute("SELECT COUNT(*) AS n FROM providers").fetchone()["n"]
+        active = con.execute("SELECT value FROM settings WHERE key='bot_active'").fetchone()
+    bot_active = not active or active["value"] != "0"
     return InlineKeyboardMarkup(inline_keyboard=[
         [btn("🔌 المزوّدون", "admin:providers")],
         [btn("💹 ضبط نسبة الربح", "admin:markup")],
+        [btn(tr(ADMIN_IDS and next(iter(ADMIN_IDS)) or 0, "admin_users"), "admin:users")],
+        [btn(tr(ADMIN_IDS and next(iter(ADMIN_IDS)) or 0, "admin_broadcast"), "admin:broadcast")],
+        [btn(tr(ADMIN_IDS and next(iter(ADMIN_IDS)) or 0, "admin_payments"), "admin:payments")],
+        [btn(tr(ADMIN_IDS and next(iter(ADMIN_IDS)) or 0, "admin_referral"), "admin:referral")],
+        [btn(tr(ADMIN_IDS and next(iter(ADMIN_IDS)) or 0, "admin_ui"), "admin:ui")],
+        [btn(tr(ADMIN_IDS and next(iter(ADMIN_IDS)) or 0, "admin_bot_toggle" if bot_active else "admin_bot_start"), "admin:toggle_bot")],
         [btn("↩️ القائمة الرئيسية", "home")],
     ])
 
@@ -289,6 +382,8 @@ def provider_list_markup(uid):
 def provider_detail_markup(uid, pid):
     return InlineKeyboardMarkup(inline_keyboard=[
         [btn(tr(uid, "sync"), f"provider:sync:{pid}")],
+        [btn("🔎 فحص الاتصال", f"provider:check:{pid}"), btn("💰 رصيد المزوّد", f"provider:balance:{pid}")],
+        [btn("🗑 حذف المزوّد", f"provider:delete:{pid}")],
         [btn(tr(uid, "back"), "admin:providers")],
     ])
 
@@ -480,6 +575,157 @@ async def admin_home(callback: CallbackQuery):
     await callback.answer()
 
 
+@dp.callback_query(F.data == "admin:users")
+async def admin_users(callback: CallbackQuery):
+    if not admin_callback(callback):
+        await callback.answer(tr(callback.from_user.id, "admin_only"), show_alert=True); return
+    with db() as con: con.execute("UPDATE users SET awaiting='admin_user_id',awaiting_data=NULL WHERE id=?", (callback.from_user.id,))
+    await callback.message.answer(tr(callback.from_user.id, "user_id_ask")); await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("admin:user:"))
+async def admin_user_action(callback: CallbackQuery):
+    if not admin_callback(callback):
+        await callback.answer(tr(callback.from_user.id, "admin_only"), show_alert=True); return
+    parts = callback.data.split(":")
+    if len(parts) != 4:
+        await callback.answer(tr(callback.from_user.id, "invalid"), show_alert=True); return
+    action, target = parts[2], int(parts[3])
+    with db() as con: user = con.execute("SELECT * FROM users WHERE id=?", (target,)).fetchone()
+    if not user:
+        await callback.answer(tr(callback.from_user.id, "user_not_found"), show_alert=True); return
+    if action in ("add", "deduct"):
+        with db() as con:
+            con.execute("UPDATE users SET awaiting='admin_user_amount',awaiting_data=? WHERE id=?", (json.dumps({"target": target, "action": action}), callback.from_user.id))
+        await callback.message.answer(tr(callback.from_user.id, "amount_ask")); await callback.answer(); return
+    if action in ("ban", "unban"):
+        with db() as con: con.execute("UPDATE users SET banned=? WHERE id=?", (1 if action == "ban" else 0, target))
+        await callback.answer(tr(callback.from_user.id, "user_ban_done"), show_alert=True)
+    elif action == "withdraw":
+        with db() as con: con.execute("UPDATE users SET balance=0 WHERE id=?", (target,))
+        await callback.answer(tr(callback.from_user.id, "user_balance_done", balance=0), show_alert=True)
+    else:
+        await callback.answer(tr(callback.from_user.id, "invalid"), show_alert=True); return
+    with db() as con: user = con.execute("SELECT * FROM users WHERE id=?", (target,)).fetchone()
+    await callback.message.edit_text(tr(callback.from_user.id, "user_action", uid=target, balance=user["balance"],
+        banned=tr(callback.from_user.id, "user_banned" if user["banned"] else "user_active")), reply_markup=user_actions_markup(callback.from_user.id, user))
+
+
+def user_actions_markup(admin_id, user):
+    uid = user["id"]
+    ban_button = ("user_unban", "unban") if user["banned"] else ("user_ban", "ban")
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [btn(tr(admin_id, "user_add"), f"admin:user:add:{uid}"), btn(tr(admin_id, "user_deduct"), f"admin:user:deduct:{uid}")],
+        [btn(tr(admin_id, "user_withdraw"), f"admin:user:withdraw:{uid}")],
+        [btn(tr(admin_id, ban_button[0]), f"admin:user:{ban_button[1]}:{uid}")],
+        [btn(tr(admin_id, "back"), "admin:home")],
+    ])
+
+
+@dp.callback_query(F.data == "admin:toggle_bot")
+async def admin_toggle_bot(callback: CallbackQuery):
+    if not admin_callback(callback):
+        await callback.answer(tr(callback.from_user.id, "admin_only"), show_alert=True); return
+    with db() as con:
+        row = con.execute("SELECT value FROM settings WHERE key='bot_active'").fetchone()
+        active = "0" if not row or row["value"] != "0" else "1"
+        con.execute("INSERT INTO settings(key,value) VALUES('bot_active',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (active,))
+    await callback.message.edit_text(tr(callback.from_user.id, "admin_panel", markup=markup_percent(), providers=provider_count()), reply_markup=admin_markup())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin:referral")
+async def admin_referral(callback: CallbackQuery):
+    if not admin_callback(callback):
+        await callback.answer(tr(callback.from_user.id, "admin_only"), show_alert=True); return
+    with db() as con: con.execute("UPDATE users SET awaiting='admin_referral' WHERE id=?", (callback.from_user.id,))
+    await callback.message.answer(tr(callback.from_user.id, "referral_ask")); await callback.answer()
+
+
+@dp.callback_query(F.data == "admin:broadcast")
+async def admin_broadcast_start(callback: CallbackQuery):
+    if not admin_callback(callback):
+        await callback.answer(tr(callback.from_user.id, "admin_only"), show_alert=True); return
+    with db() as con: con.execute("UPDATE users SET awaiting='admin_broadcast' WHERE id=?", (callback.from_user.id,))
+    await callback.message.answer(tr(callback.from_user.id, "broadcast_ask")); await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("admin:broadcast:"))
+async def admin_broadcast_action(callback: CallbackQuery, bot: Bot):
+    if not admin_callback(callback):
+        await callback.answer(tr(callback.from_user.id, "admin_only"), show_alert=True); return
+    mode = callback.data.rsplit(":", 1)[1]
+    if mode == "cancel":
+        with db() as con: con.execute("UPDATE users SET awaiting=NULL,awaiting_data=NULL WHERE id=?", (callback.from_user.id,))
+        await callback.message.edit_text("تم إلغاء الرسالة.", reply_markup=admin_markup()); await callback.answer(); return
+    admin = get_user(callback.from_user.id)
+    if mode != "send" or admin["awaiting"] != "admin_broadcast_confirm":
+        await callback.answer(tr(callback.from_user.id, "invalid"), show_alert=True); return
+    text = json.loads(admin["awaiting_data"] or "{}").get("text", "")
+    with db() as con:
+        users = [row["id"] for row in con.execute("SELECT id FROM users WHERE banned=0 AND id<>?", (callback.from_user.id,)).fetchall()]
+        con.execute("UPDATE users SET awaiting=NULL,awaiting_data=NULL WHERE id=?", (callback.from_user.id,))
+    sent = failed = 0
+    await callback.answer("جارٍ إرسال الرسالة…")
+    for target in users:
+        try:
+            await bot.send_message(target, text)
+            sent += 1
+            await asyncio.sleep(0.04)
+        except Exception:
+            failed += 1
+    await callback.message.edit_text(tr(callback.from_user.id, "broadcast_sent", sent=sent, failed=failed), reply_markup=admin_markup())
+
+
+@dp.callback_query(F.data == "admin:payments")
+async def admin_payments(callback: CallbackQuery):
+    if not admin_callback(callback):
+        await callback.answer(tr(callback.from_user.id, "admin_only"), show_alert=True); return
+    with db() as con: methods = con.execute("SELECT * FROM payment_methods ORDER BY id").fetchall()
+    rows = [[btn(f"💳 {m['name']}", f"admin:payment:view:{m['id']}"), btn(tr(callback.from_user.id, "payment_edit"), f"admin:payment:edit:{m['id']}"), btn(tr(callback.from_user.id, "payment_delete"), f"admin:payment:delete:{m['id']}")] for m in methods]
+    rows.append([btn(tr(callback.from_user.id, "payment_add"), "admin:payment:add")])
+    rows.append([btn(tr(callback.from_user.id, "back"), "admin:home")])
+    await callback.message.edit_text(tr(callback.from_user.id, "payment_empty") if not methods else tr(callback.from_user.id, "admin_payments"), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("admin:payment:"))
+async def admin_payment_action(callback: CallbackQuery):
+    if not admin_callback(callback):
+        await callback.answer(tr(callback.from_user.id, "admin_only"), show_alert=True); return
+    parts = callback.data.split(":")
+    action = parts[2]
+    mid = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else None
+    if action == "add":
+        with db() as con: con.execute("UPDATE users SET awaiting='admin_payment_name',awaiting_data='{}' WHERE id=?", (callback.from_user.id,))
+        await callback.message.answer(tr(callback.from_user.id, "payment_name_ask")); await callback.answer(); return
+    if action == "edit" and mid:
+        with db() as con: method = con.execute("SELECT * FROM payment_methods WHERE id=?", (mid,)).fetchone()
+        if method:
+            with db() as con: con.execute("UPDATE users SET awaiting='admin_payment_name',awaiting_data=? WHERE id=?", (json.dumps({"id": mid, "name": method["name"]}, ensure_ascii=False), callback.from_user.id))
+            await callback.message.answer(tr(callback.from_user.id, "payment_name_ask")); await callback.answer(); return
+    if action == "view" and mid:
+        with db() as con: method = con.execute("SELECT * FROM payment_methods WHERE id=?", (mid,)).fetchone()
+        if method: await callback.message.answer(f"<b>{html.escape(method['name'])}</b>\n\n{html.escape(method['details'])}")
+        await callback.answer(); return
+    if action == "delete" and mid:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[btn("تأكيد الحذف", f"admin:payment:delete_confirm:{mid}")], [btn(tr(callback.from_user.id, "back"), "admin:payments")]])
+        await callback.message.edit_text("تأكيد حذف طريقة الدفع؟", reply_markup=kb); await callback.answer(); return
+    if action == "delete_confirm" and mid:
+        with db() as con: con.execute("DELETE FROM payment_methods WHERE id=?", (mid,))
+        await callback.message.edit_text(tr(callback.from_user.id, "payment_deleted"), reply_markup=InlineKeyboardMarkup(inline_keyboard=[[btn(tr(callback.from_user.id, "back"), "admin:payments")]]))
+        await callback.answer(); return
+    await callback.answer(tr(callback.from_user.id, "invalid"), show_alert=True)
+
+
+@dp.callback_query(F.data == "admin:ui")
+async def admin_ui(callback: CallbackQuery):
+    if not admin_callback(callback):
+        await callback.answer(tr(callback.from_user.id, "admin_only"), show_alert=True); return
+    with db() as con: con.execute("UPDATE users SET awaiting='admin_ui_label' WHERE id=?", (callback.from_user.id,))
+    await callback.message.answer(tr(callback.from_user.id, "ui_labels_text")); await callback.answer()
+
+
 @dp.callback_query(F.data == "admin:providers")
 async def admin_providers(callback: CallbackQuery):
     if not admin_callback(callback):
@@ -510,6 +756,39 @@ async def provider_actions(callback: CallbackQuery, bot: Bot):
             await callback.answer("Provider not found", show_alert=True); return
         with db() as con: service_count = con.execute("SELECT COUNT(*) AS n FROM products WHERE provider_id=?", (pid,)).fetchone()["n"]
         await callback.message.edit_text(f"🔌 <b>{html.escape(p['name'])}</b>\nServices: {service_count}\nAPI key: saved encrypted", reply_markup=provider_detail_markup(callback.from_user.id, pid))
+        await callback.answer(); return
+    if len(parts) == 3 and parts[1] in ("check", "balance", "delete"):
+        pid = int(parts[2])
+        with db() as con: p = con.execute("SELECT * FROM providers WHERE id=?", (pid,)).fetchone()
+        if not p:
+            await callback.answer("المزوّد غير موجود.", show_alert=True); return
+        if parts[1] == "delete":
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [btn("تأكيد الحذف", f"provider:delete_confirm:{pid}")],
+                [btn(tr(callback.from_user.id, "back"), f"provider:{pid}")],
+            ])
+            await callback.message.edit_text(f"هل تريد حذف المزوّد <b>{html.escape(p['name'])}</b> وإخفاء خدماته؟", reply_markup=kb)
+            await callback.answer(); return
+        try:
+            token = decrypt_secret(p["encrypted_token"])
+            if parts[1] == "check":
+                services = await asyncio.to_thread(fetch_services, p["api_url"], token)
+                await callback.message.answer(f"✅ الاتصال يعمل. عدد الخدمات المسترجعة: <b>{len(services)}</b>.")
+            else:
+                balance = await asyncio.to_thread(fetch_balance, p["api_url"], token)
+                await callback.message.answer(f"💰 رصيد {html.escape(p['name'])}: <b>{html.escape(str(balance['balance']))} {html.escape(str(balance['currency']))}</b>")
+        except Exception as exc:
+            logging.exception("Provider connection action failed")
+            await callback.message.answer(f"تعذر الاتصال: {html.escape(str(exc)[:200])}")
+        await callback.answer(); return
+    if len(parts) == 3 and parts[1] == "delete_confirm":
+        pid = int(parts[2])
+        with db() as con:
+            p = con.execute("SELECT name FROM providers WHERE id=?", (pid,)).fetchone()
+            if p:
+                con.execute("UPDATE products SET active=0,provider_id=NULL,remote_service_id=NULL WHERE provider_id=?", (pid,))
+                con.execute("DELETE FROM providers WHERE id=?", (pid,))
+        await callback.message.edit_text("تم حذف المزوّد وإخفاء خدماته." if p else "المزوّد غير موجود.", reply_markup=admin_markup())
         await callback.answer(); return
     if len(parts) == 3 and parts[1] == "sync":
         pid = int(parts[2])
@@ -614,7 +893,7 @@ def provider_product_details(product):
     if order_fields:
         labels = "، ".join(field["label"] for field in order_fields)
     elif not any(key in service for key in ("order_fields", "input_fields", "custom_fields", "fields", "parameters")):
-        labels = "Target link، Quantity"
+        labels = "Quantity" if "stock" in service or "available" in service else "Target link، Quantity"
     else:
         labels = ""
     if labels:
@@ -672,8 +951,23 @@ async def buy(callback: CallbackQuery, bot: Bot):
 @dp.callback_query(F.data == "wallet")
 async def wallet(callback: CallbackQuery):
     user = get_user(callback.from_user.id)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[btn(tr(user["id"], "topup"), "topup")], [btn(tr(user["id"], "back"), "home")]])
+    with db() as con: methods = con.execute("SELECT id,name FROM payment_methods ORDER BY id").fetchall()
+    rows = [[btn(tr(user["id"], "topup"), "topup")]]
+    rows.extend([[btn(f"💳 {method['name']}", f"payment:view:{method['id']}")] for method in methods])
+    rows.append([btn(tr(user["id"], "back"), "home")])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
     await callback.message.edit_text(tr(user["id"], "balance", balance=user["balance"]), reply_markup=kb); await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("payment:view:"))
+async def payment_view(callback: CallbackQuery):
+    mid = int(callback.data.rsplit(":", 1)[1])
+    with db() as con: method = con.execute("SELECT * FROM payment_methods WHERE id=?", (mid,)).fetchone()
+    if not method:
+        await callback.answer(tr(callback.from_user.id, "payment_empty"), show_alert=True); return
+    body = f"💳 <b>{html.escape(method['name'])}</b>\n\n{html.escape(method['details'])}\n\n{html.escape(tr(callback.from_user.id, 'payment_confirm'))}"
+    await callback.message.edit_text(body, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[btn(tr(callback.from_user.id, "back"), "wallet")]]))
+    await callback.answer()
 
 
 @dp.callback_query(F.data == "topup")
@@ -702,7 +996,9 @@ async def profile(callback: CallbackQuery):
 @dp.callback_query(F.data == "refer")
 async def refer(callback: CallbackQuery, bot: Bot):
     me = await bot.get_me(); link = f"https://t.me/{me.username}?start=ref_{callback.from_user.id}"
-    await callback.message.edit_text(tr(callback.from_user.id, "ref_text", link=html.escape(link)), reply_markup=home_markup(callback.from_user.id)); await callback.answer()
+    with db() as con: row = con.execute("SELECT value FROM settings WHERE key='referral_percent'").fetchone()
+    percent = float(row["value"]) if row else 0
+    await callback.message.edit_text(tr(callback.from_user.id, "ref_text", link=html.escape(link), percent=percent), reply_markup=home_markup(callback.from_user.id)); await callback.answer()
 
 
 @dp.callback_query(F.data == "api")
@@ -784,6 +1080,8 @@ async def handle_admin_command(message: Message):
                 if status == "cancelled":
                     con.execute("UPDATE users SET balance=balance+? WHERE id=?", (order["price"], order["user_id"]))
                     con.execute("UPDATE products SET stock=stock+1 WHERE id=?", (order["product_id"],))
+                elif status == "approved":
+                    pay_referral_commission(con, int(order_id))
             await message.answer("Order updated.")
             await message.bot.send_message(order["user_id"], tr(order["user_id"], "user_notice", id=order_id, status=tr(order["user_id"], status)))
         else: raise ValueError
@@ -814,7 +1112,9 @@ async def submit_provider_order(message: Message, bot: Bot, user, product, order
     try:
         token = decrypt_secret(provider["encrypted_token"])
         remote_id = await asyncio.to_thread(submit_order, provider["api_url"], token, product["remote_service_id"], order_fields)
-        with db() as con: con.execute("UPDATE orders SET status='processing',provider_order_id=? WHERE id=?", (remote_id, order_id))
+        with db() as con:
+            con.execute("UPDATE orders SET status='processing',provider_order_id=? WHERE id=?", (remote_id, order_id))
+            pay_referral_commission(con, order_id)
         await message.answer(tr(uid, "service_order_ok", id=order_id, remote_id=html.escape(remote_id)), reply_markup=home_markup(uid))
         for admin in ADMIN_IDS:
             try: await bot.send_message(admin, f"Provider order #{order_id} accepted · user {uid} · remote ID {html.escape(remote_id)} · ${cost:.2f}")
@@ -875,6 +1175,88 @@ async def incoming_text(message: Message, bot: Bot):
             con.execute("UPDATE products SET price=provider_rate*(1+?/100.0) WHERE provider_id IS NOT NULL", (value,))
             con.execute("UPDATE users SET awaiting=NULL WHERE id=?", (uid,))
         await message.answer(tr(uid, "markup_done", markup=value), reply_markup=admin_markup()); return
+    if mode and mode.startswith("admin_") and uid not in ADMIN_IDS:
+        with db() as con: con.execute("UPDATE users SET awaiting=NULL,awaiting_data=NULL WHERE id=?", (uid,))
+        await message.answer(tr(uid, "unknown")); return
+    if mode == "admin_user_id":
+        if not text.isdigit():
+            await message.answer(tr(uid, "user_id_ask")); return
+        target = int(text)
+        with db() as con: target_user = con.execute("SELECT * FROM users WHERE id=?", (target,)).fetchone()
+        if not target_user:
+            await message.answer(tr(uid, "user_not_found")); return
+        with db() as con: con.execute("UPDATE users SET awaiting=NULL,awaiting_data=NULL WHERE id=?", (uid,))
+        await message.answer(tr(uid, "user_action", uid=target, balance=target_user["balance"], banned=tr(uid, "user_banned" if target_user["banned"] else "user_active")), reply_markup=user_actions_markup(uid, target_user)); return
+    if mode == "admin_user_amount":
+        try: amount = float(text.replace(",", "."))
+        except ValueError:
+            await message.answer(tr(uid, "amount_ask")); return
+        if amount <= 0:
+            await message.answer(tr(uid, "amount_ask")); return
+        try: details = json.loads(user["awaiting_data"] or "{}")
+        except json.JSONDecodeError: details = {}
+        target, action = details.get("target"), details.get("action")
+        if not target or action not in ("add", "deduct"):
+            await message.answer(tr(uid, "invalid")); return
+        with db() as con:
+            if action == "add": con.execute("UPDATE users SET balance=balance+? WHERE id=?", (amount, target))
+            else:
+                updated = con.execute("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", (amount, target, amount))
+                if not updated.rowcount:
+                    await message.answer(tr(uid, "no_balance")); return
+            con.execute("UPDATE users SET awaiting=NULL,awaiting_data=NULL WHERE id=?", (uid,))
+            target_user = con.execute("SELECT * FROM users WHERE id=?", (target,)).fetchone()
+        await message.answer(tr(uid, "user_balance_done", balance=target_user["balance"]), reply_markup=user_actions_markup(uid, target_user))
+        try: await bot.send_message(target, tr(target, "balance", balance=target_user["balance"]))
+        except Exception: pass
+        return
+    if mode == "admin_referral":
+        try: percent = float(text.replace(",", "."))
+        except ValueError:
+            await message.answer(tr(uid, "referral_ask")); return
+        if not 0 <= percent <= 100:
+            await message.answer(tr(uid, "referral_ask")); return
+        with db() as con:
+            con.execute("INSERT INTO settings(key,value) VALUES('referral_percent',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(percent),))
+            con.execute("UPDATE users SET awaiting=NULL WHERE id=?", (uid,))
+        await message.answer(tr(uid, "referral_done", percent=percent), reply_markup=admin_markup()); return
+    if mode == "admin_broadcast":
+        if not text:
+            await message.answer(tr(uid, "broadcast_ask")); return
+        with db() as con:
+            count = con.execute("SELECT COUNT(*) AS n FROM users WHERE banned=0 AND id<>?", (uid,)).fetchone()["n"]
+            con.execute("UPDATE users SET awaiting='admin_broadcast_confirm',awaiting_data=? WHERE id=?", (json.dumps({"text": text}, ensure_ascii=False), uid))
+        kb = InlineKeyboardMarkup(inline_keyboard=[[btn("✅ إرسال", "admin:broadcast:send"), btn("✖️ إلغاء", "admin:broadcast:cancel")]])
+        await message.answer(tr(uid, "broadcast_confirm", count=count) + "\n\n" + html.escape(text), reply_markup=kb); return
+    if mode == "admin_broadcast_confirm":
+        await message.answer("استخدم زري الإرسال أو الإلغاء."); return
+    if mode == "admin_payment_name":
+        if not text or len(text) > 80:
+            await message.answer(tr(uid, "payment_name_ask")); return
+        try: details = json.loads(user["awaiting_data"] or "{}")
+        except json.JSONDecodeError: details = {}
+        details["name"] = text
+        with db() as con: con.execute("UPDATE users SET awaiting='admin_payment_details',awaiting_data=? WHERE id=?", (json.dumps(details, ensure_ascii=False), uid))
+        await message.answer(tr(uid, "payment_details_ask")); return
+    if mode == "admin_payment_details":
+        try: details = json.loads(user["awaiting_data"] or "{}")
+        except json.JSONDecodeError: details = {}
+        if not details.get("name") or not text:
+            await message.answer(tr(uid, "payment_details_ask")); return
+        with db() as con:
+            if details.get("id"): con.execute("UPDATE payment_methods SET name=?,details=? WHERE id=?", (details["name"], text, details["id"]))
+            else: con.execute("INSERT INTO payment_methods(name,details) VALUES(?,?)", (details["name"], text))
+            con.execute("UPDATE users SET awaiting=NULL,awaiting_data=NULL WHERE id=?", (uid,))
+        await message.answer(tr(uid, "payment_saved"), reply_markup=admin_markup()); return
+    if mode == "admin_ui_label":
+        key, sep, label = text.partition("|")
+        allowed = {"shop", "wallet", "orders", "profile", "refer", "api", "support", "language", "supplier", "buy", "back", "topup", "provider:sync", "provider:check", "provider:balance", "provider:delete", "admin:users", "admin:broadcast", "admin:payments", "admin:referral", "admin:ui", "admin:toggle_bot", "admin:user:add", "admin:user:deduct", "admin:user:withdraw", "admin:user:ban", "admin:user:unban", "admin:payment:add", "admin:payment:edit", "admin:payment:delete", "admin:broadcast:send", "admin:broadcast:cancel"}
+        if not sep or key.strip() not in allowed or not label.strip() or len(label.strip()) > 40:
+            await message.answer(tr(uid, "ui_labels_text")); return
+        with db() as con:
+            con.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (f"button_label:{key.strip()}", label.strip()))
+            con.execute("UPDATE users SET awaiting=NULL WHERE id=?", (uid,))
+        await message.answer(tr(uid, "ui_label_saved"), reply_markup=admin_markup()); return
     if mode == "order_link":  # Finish an order started before the provider-driven form update.
         with db() as con: p = con.execute("SELECT * FROM products WHERE id=? AND active=1", (user["awaiting_product_id"],)).fetchone()
         if not p:
@@ -904,6 +1286,14 @@ async def incoming_text(message: Message, bot: Bot):
             try: quantity = int(text)
             except ValueError:
                 await message.answer(tr(uid, "service_quantity_ask", min=p["min_quantity"] or "…", max=p["max_quantity"] or "…")); return
+            try: service_data = json.loads(p["provider_service_json"] or "{}")
+            except (TypeError, json.JSONDecodeError): service_data = {}
+            stock_value = service_data.get("stock", service_data.get("available"))
+            try:
+                available = int(stock_value) if stock_value not in (None, "", True, False) else None
+            except (TypeError, ValueError): available = None
+            if available is not None and quantity > available:
+                await message.answer(tr(uid, "service_quantity_bad", min=p["min_quantity"] or 1, max=available)); return
             if p["min_quantity"] is not None and quantity < p["min_quantity"]:
                 await message.answer(tr(uid, "service_quantity_bad", min=p["min_quantity"], max=p["max_quantity"] or "∞")); return
             if p["max_quantity"] is not None and quantity > p["max_quantity"]:
@@ -934,7 +1324,7 @@ async def incoming_text(message: Message, bot: Bot):
         try: extra_fields = json.loads(user["awaiting_data"] or "{}").get("values", {})
         except (json.JSONDecodeError, AttributeError): extra_fields = {}
         extra_fields.update({"link": user["awaiting_link"] or "", "quantity": quantity})
-        await submit_provider_order(message, bot, user, p, extra_fields); return
+        await show_provider_checkout(message, user, p, extra_fields); return
     if mode not in (None, "topup", "support", "supplier"):
         with db() as con: con.execute("UPDATE users SET awaiting=NULL WHERE id=?", (uid,))
     # A number is accepted as a top-up amount when the wallet flow is active.
