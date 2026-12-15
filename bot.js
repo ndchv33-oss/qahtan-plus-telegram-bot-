@@ -5270,8 +5270,10 @@ async function handle(update) {
         }
         const startMatch = text.match(/^\/(start|menu)(?:@[^\s]+)?(?:\s+(.+))?$/i);
         if (startMatch) {
+            console.log(`[Telegram] /${startMatch[1]} received from ${userId}`);
             if (accessConfig.login?.enabled === false && !isAdmin(userId)) {
-                await send(chatId, "🚫 تسجيل الدخول إلى البوت مغلق حاليًا.");
+                const result = await send(chatId, "🚫 تسجيل الدخول إلى البوت مغلق حاليًا.");
+                if (!result.ok) console.error("[Telegram] /start reply failed:", result.description ?? "unknown error");
                 return;
             }
             const now = Date.now();
@@ -5287,7 +5289,8 @@ async function handle(update) {
             if (!(await isSubscribed(userId))) {
                 pendingStartPayloads.set(userId, startMatch[2]);
                 await removeBottomKeyboard(chatId);
-                await send(chatId, subscriptionMessage(), mandatorySubscriptionKeyboard());
+                const result = await send(chatId, subscriptionMessage(), mandatorySubscriptionKeyboard());
+                if (!result.ok) console.error("[Telegram] /start subscription reply failed:", result.description ?? "unknown error");
                 return;
             }
             const payload = startMatch[2];
@@ -5298,7 +5301,8 @@ async function handle(update) {
                 return;
             }
             await removeBottomKeyboard(chatId);
-            await completeStart(chatId, userId, payload, true);
+            const result = await completeStart(chatId, userId, payload, true);
+            if (result?.ok === false) console.error("[Telegram] /start menu delivery failed:", result.description ?? "unknown error");
         }
         else if (/^\/cancel(?:@[^\s]+)?$/i.test(text)) {
             ordersChannelInputSessions.delete(userId);
@@ -8684,15 +8688,17 @@ async function main() {
         } catch (error) { console.warn(`Telegram command setup temporarily failed (${commandRequest.scope.type}):`, error instanceof Error ? error.message : "network error"); }
     }
     try {
-        const webhookResult = await call("deleteWebhook", { drop_pending_updates: true });
+        const webhookResult = await call("deleteWebhook", { drop_pending_updates: false });
         if (!webhookResult.ok) console.warn("Could not clear Telegram webhook before polling:", webhookResult.description ?? "unknown error");
     } catch (error) { console.warn("Could not clear Telegram webhook before polling:", error instanceof Error ? error.message : "network error"); }
     console.log("Telegram bot connected with referrals, commands, and Inline Keyboard.");
     if (!newUsersChatId) console.warn("New-user notifications have no Telegram chat ID; the invite URL cannot receive messages. Owner must run /setnewuserschannel inside the target group, then /testnewuserschannel.");
     auditServiceMargins();
-    try { await syncAllProviders(); } catch (error) { console.warn("Initial provider sync failed; the bot will retry in the background:", error instanceof Error ? error.message : "network error"); }
+    // Start Telegram polling immediately. Provider APIs may respond slowly, and
+    // their initial sync must not prevent users from opening the bot with /start.
+    void syncAllProviders().catch(error => console.warn("Initial provider sync failed; the bot will retry in the background:", error instanceof Error ? error.message : "network error"));
     void checkAllProviderHealth().catch(error => console.warn("Initial provider health check failed:", error instanceof Error ? error.message : "network error"));
-    try { await syncPendingOrders(); } catch (error) { console.warn("Initial order refresh failed; the bot will retry:", error instanceof Error ? error.message : "network error"); }
+    void syncPendingOrders().catch(error => console.warn("Initial order refresh failed; the bot will retry:", error instanceof Error ? error.message : "network error"));
     const syncIntervalMs = Math.max(60_000, Number(process.env.PROVIDER_SYNC_INTERVAL_MS ?? 600_000));
     const healthIntervalMs = Math.max(300_000, Number(process.env.PROVIDER_HEALTH_CHECK_INTERVAL_MS ?? 600_000));
     const orderCheckIntervalMs = Math.max(30_000, Number(process.env.ORDER_STATUS_CHECK_INTERVAL_MS ?? 120_000));
