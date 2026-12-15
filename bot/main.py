@@ -18,7 +18,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from dotenv import load_dotenv
-from provider_api import decrypt_secret, encrypt_secret, fetch_balance, fetch_services, submit_order, validate_api_url
+from provider_api import AmbiguousOrderError, decrypt_secret, encrypt_secret, fetch_balance, fetch_services, get_order, is_pandora_api, quote_product, submit_order, validate_api_url
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -479,6 +479,13 @@ def provider_order_fields(product):
     """Use the provider's declared form order; fall back to the common panel contract."""
     try: service = json.loads(product["provider_service_json"] or "{}")
     except (TypeError, json.JSONDecodeError): service = {}
+    if service.get("api_provider") == "pandora":
+        quantity = {"key": "quantity", "label": f"Quantity ({product['min_quantity'] or 1}–{product['max_quantity'] or 10000})", "type": "number", "options": []}
+        fields = [quantity]
+        if service.get("delivery_type") == "activation":
+            instructions = service.get("activation_instructions") or "أدخل هدفًا واحدًا لكل وحدة، كل هدف في سطر مستقل."
+            fields.append({"key": "activation_targets", "label": "Activation targets · " + str(instructions)[:180], "type": "targets", "options": []})
+        return fields
     schema_present = any(key in service for key in ("order_fields", "input_fields", "custom_fields", "fields", "parameters"))
     fields = provider_custom_fields(product)
     if schema_present:
@@ -517,20 +524,39 @@ def provider_quantity_and_cost(product, order_fields):
 
 async def show_provider_checkout(message: Message, user, product, order_fields):
     quantity, cost = provider_quantity_and_cost(product, order_fields)
+    quote = None
+    try: service = json.loads(product["provider_service_json"] or "{}")
+    except (TypeError, json.JSONDecodeError): service = {}
+    if service.get("api_provider") == "pandora":
+        with db() as con: provider = con.execute("SELECT * FROM providers WHERE id=?", (product["provider_id"],)).fetchone()
+        remote_id = product["remote_service_id"].split("::", 1)
+        try:
+            quote = await asyncio.to_thread(quote_product, provider["api_url"], decrypt_secret(provider["encrypted_token"],), remote_id[0], quantity, remote_id[1] if len(remote_id) > 1 else None)
+        except Exception as exc:
+            with db() as con: con.execute("UPDATE users SET awaiting=NULL,awaiting_product_id=NULL,awaiting_data=NULL WHERE id=?", (user["id"],))
+            await message.answer(f"تعذر تحديث سعر/مخزون المنتج من المزود: {html.escape(str(exc)[:220])}")
+            return
+        if not quote.get("can_purchase"):
+            with db() as con: con.execute("UPDATE users SET awaiting=NULL,awaiting_product_id=NULL,awaiting_data=NULL WHERE id=?", (user["id"],))
+            await message.answer("المزود لا يتيح الكمية المطلوبة حاليًا. حدّث قائمة الخدمات وحاول مجددًا.")
+            return
+        quote_total = float(quote["total_amount"])
+        cost = round(quote_total * (1 + markup_percent() / 100), 2)
+        rate_unit = 1
+        unit_price = float(quote["unit_price"]) * (1 + markup_percent() / 100)
+    else:
+        rate_unit = provider_rate_unit(service)
+        has_quantity = any(str(key).casefold() in {"quantity", "amount", "count", "units"} for key in order_fields)
+        unit_price = product["price"] / rate_unit if has_quantity else product["price"]
     with db() as con:
         con.execute("UPDATE users SET awaiting='provider_checkout',awaiting_product_id=?,awaiting_link=NULL,awaiting_data=? WHERE id=?",
-                    (product["id"], json.dumps({"values": order_fields}, ensure_ascii=False), user["id"]))
+                    (product["id"], json.dumps({"values": order_fields, "quote": quote}, ensure_ascii=False), user["id"]))
     user = get_user(user["id"])
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [btn(tr(user["id"], "provider_wallet_pay"), "providerpay:wallet")],
         [btn(tr(user["id"], "provider_topup"), "topup")],
         [btn(tr(user["id"], "provider_cancel"), "providerpay:cancel")],
     ])
-    try: service = json.loads(product["provider_service_json"] or "{}")
-    except (TypeError, json.JSONDecodeError): service = {}
-    rate_unit = provider_rate_unit(service)
-    has_quantity = any(str(key).casefold() in {"quantity", "amount", "count", "units"} for key in order_fields)
-    unit_price = product["price"] / rate_unit if has_quantity else product["price"]
     await message.answer(tr(user["id"], "provider_checkout", product=html.escape(product["name"]), quantity=quantity,
                            unit_price=unit_price, total=cost, balance=user["balance"]), reply_markup=kb)
 
@@ -551,16 +577,27 @@ async def provider_payment(callback: CallbackQuery, bot: Bot):
         await callback.answer(tr(uid, "invalid"), show_alert=True); return
     with db() as con:
         product = con.execute("SELECT * FROM products WHERE id=? AND active=1", (user["awaiting_product_id"],)).fetchone()
-    try: values = json.loads(user["awaiting_data"] or "{}").get("values", {})
+    quote = None
+    state = {}
+    try:
+        state = json.loads(user["awaiting_data"] or "{}")
+        values = state.get("values", {})
+        quote = state.get("quote")
     except (json.JSONDecodeError, AttributeError): values = {}
     if not product:
         await callback.answer(tr(uid, "provider_checkout_stale"), show_alert=True); return
     _, cost = provider_quantity_and_cost(product, values)
+    try: service = json.loads(product["provider_service_json"] or "{}")
+    except (TypeError, json.JSONDecodeError): service = {}
+    if service.get("api_provider") == "pandora":
+        if not quote:
+            await callback.answer(tr(uid, "provider_checkout_stale"), show_alert=True); return
+        cost = round(float(quote["total_amount"]) * (1 + markup_percent() / 100), 2)
     if user["balance"] < cost:
         await callback.answer(tr(uid, "no_balance"), show_alert=True); return
     await callback.answer()
     await callback.message.edit_text("⏳ " + tr(uid, "provider_syncing"))
-    await submit_provider_order(callback.message, bot, user, product, values)
+    await submit_provider_order(callback.message, bot, user, product, values, quote=quote)
 
 
 def admin_callback(callback):
@@ -776,7 +813,8 @@ async def provider_actions(callback: CallbackQuery, bot: Bot):
                 await callback.message.answer(f"✅ الاتصال يعمل. عدد الخدمات المسترجعة: <b>{len(services)}</b>.")
             else:
                 balance = await asyncio.to_thread(fetch_balance, p["api_url"], token)
-                await callback.message.answer(f"💰 رصيد {html.escape(p['name'])}: <b>{html.escape(str(balance['balance']))} {html.escape(str(balance['currency']))}</b>")
+                reserved = f" · محجوز: {html.escape(str(balance.get('reserved_balance')))}" if balance.get("reserved_balance") is not None else ""
+                await callback.message.answer(f"💰 رصيد {html.escape(p['name'])}: <b>{html.escape(str(balance['balance']))} {html.escape(str(balance['currency']))}{reserved}</b>")
         except Exception as exc:
             logging.exception("Provider connection action failed")
             await callback.message.answer(f"تعذر الاتصال: {html.escape(str(exc)[:200])}")
@@ -799,35 +837,43 @@ async def provider_actions(callback: CallbackQuery, bot: Bot):
         try:
             key = decrypt_secret(p["encrypted_token"])
             services = await asyncio.to_thread(fetch_services, p["api_url"], key)
-            imported = 0
+            if not services:
+                raise ValueError("The provider returned an empty catalog. Existing services were kept; verify that products are published and the API key has catalog:read access.")
             markup = markup_percent()
+            normalized_services = []
+            for sort_order, item in enumerate(services):
+                remote_id = item.get("service", item.get("id"))
+                name = item.get("name")
+                try: rate = float(item.get("rate", item.get("price")))
+                except (TypeError, ValueError): continue
+                if remote_id is None or not name or rate < 0: continue
+                try: min_q = int(item["min"]) if item.get("min") not in (None, "") else None
+                except (TypeError, ValueError): min_q = None
+                try: max_q = int(item["max"]) if item.get("max") not in (None, "") else None
+                except (TypeError, ValueError): max_q = None
+                if min_q is not None and min_q < 0: min_q = None
+                if max_q is not None and max_q < 0: max_q = None
+                description = item.get("description", item.get("desc", ""))
+                if isinstance(description, dict): description = description.get("text", description.get("description", json.dumps(description, ensure_ascii=False)))
+                stock = item.get("stock", item.get("available"))
+                try: stock = max(0, int(stock)) if stock not in (None, "") else 999999
+                except (TypeError, ValueError): stock = 999999
+                normalized_services.append((sort_order, str(remote_id), str(name), rate, min_q, max_q, str(description or ""), stock, item))
+            if not normalized_services:
+                raise ValueError("The provider returned products, but none had a valid ID, name, and price. Existing services were kept.")
+            imported = 0
             with db() as con:
                 con.execute("UPDATE products SET active=0 WHERE provider_id=?", (pid,))
-                for sort_order, item in enumerate(services):
-                    remote_id = item.get("service", item.get("id"))
-                    name = item.get("name")
-                    try: rate = float(item.get("rate", item.get("price")))
-                    except (TypeError, ValueError): continue
-                    if remote_id is None or not name or rate < 0: continue
+                for sort_order, remote_id, name, rate, min_q, max_q, description, stock, item in normalized_services:
                     cat_name = str(item.get("category") or p["name"])[:80]
                     con.execute("INSERT OR IGNORE INTO categories(name,emoji) VALUES(?, '🔹')", (cat_name,))
                     cat_id = con.execute("SELECT id FROM categories WHERE name=?", (cat_name,)).fetchone()["id"]
-                    try: min_q = int(item["min"]) if item.get("min") not in (None, "") else None
-                    except (TypeError, ValueError): min_q = None
-                    try: max_q = int(item["max"]) if item.get("max") not in (None, "") else None
-                    except (TypeError, ValueError): max_q = None
                     sell_rate = rate * (1 + markup / 100)
                     details = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
-                    description = item.get("description", item.get("desc", ""))
-                    if isinstance(description, dict): description = description.get("text", description.get("description", json.dumps(description, ensure_ascii=False)))
-                    description = str(description or "")
-                    stock = item.get("stock", item.get("available"))
-                    try: stock = max(0, int(stock)) if stock not in (None, "") else 999999
-                    except (TypeError, ValueError): stock = 999999
                     con.execute("""INSERT INTO products(category_id,name,description,price,stock,provider_id,remote_service_id,provider_rate,min_quantity,max_quantity,provider_sort,provider_service_json)
                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-                        ON CONFLICT(provider_id,remote_service_id) DO UPDATE SET category_id=excluded.category_id,name=excluded.name,description=excluded.description,price=excluded.price,provider_rate=excluded.provider_rate,min_quantity=excluded.min_quantity,max_quantity=excluded.max_quantity,provider_sort=excluded.provider_sort,provider_service_json=excluded.provider_service_json,active=1""",
-                        (cat_id, str(name)[:160], description, sell_rate, stock, pid, str(remote_id), rate, min_q, max_q, sort_order, details))
+                        ON CONFLICT(provider_id,remote_service_id) DO UPDATE SET category_id=excluded.category_id,name=excluded.name,description=excluded.description,price=excluded.price,stock=excluded.stock,provider_rate=excluded.provider_rate,min_quantity=excluded.min_quantity,max_quantity=excluded.max_quantity,provider_sort=excluded.provider_sort,provider_service_json=excluded.provider_service_json,active=1""",
+                        (cat_id, name[:160], description, sell_rate, stock, pid, remote_id, rate, min_q, max_q, sort_order, details))
                     imported += 1
             await callback.message.edit_text(tr(callback.from_user.id, "provider_sync_done", count=imported, new=imported, markup=markup), reply_markup=provider_detail_markup(callback.from_user.id, pid))
         except Exception as exc:
@@ -880,11 +926,17 @@ def provider_product_details(product):
     if product["min_quantity"] is not None or product["max_quantity"] is not None:
         limits = "–".join(str(value) if value is not None else "…" for value in (product["min_quantity"], product["max_quantity"]))
         lines.append(f"🔢 Quantity: {limits}")
+    if service.get("delivery_type"):
+        lines.append(f"📬 Delivery: {html.escape(str(service['delivery_type']))}")
+    if service.get("activation_input_type"):
+        lines.append(f"🧾 Required target: {html.escape(str(service['activation_input_type']))}")
+    if service.get("activation_instructions"):
+        lines.append(f"📋 Instructions: {html.escape(str(service['activation_instructions'])[:1500])}")
     description = product["description"] or service.get("description") or service.get("desc")
     if isinstance(description, dict): description = description.get("text", description.get("description", ""))
     if description:
         lines.extend(("", "💧 <b>Description:</b>", html.escape(str(description)[:2800])))
-    known = {"name", "service", "id", "category", "rate", "price", "description", "desc", "min", "max", "stock", "available", "type", "rate_per", "billing_unit", "fields", "parameters", "input_fields", "custom_fields", "order_fields"}
+    known = {"name", "service", "id", "product_id", "variant_id", "variant_name", "api_provider", "category", "rate", "unit_price", "currency", "price", "description", "desc", "min", "minimum_quantity", "max", "maximum_quantity", "stock", "available", "available_stock", "type", "delivery_type", "activation_input_type", "activation_instructions", "updated_at", "rate_per", "billing_unit", "fields", "parameters", "input_fields", "custom_fields", "order_fields"}
     extra = [(key, value) for key, value in service.items() if key not in known and value not in (None, "", False)]
     for key, value in extra:
         if isinstance(value, (dict, list)): value = json.dumps(value, ensure_ascii=False)
@@ -980,11 +1032,51 @@ async def topup(callback: CallbackQuery):
 async def orders(callback: CallbackQuery):
     uid = callback.from_user.id
     with db() as con:
-        rows = con.execute("SELECT o.id,o.price,o.status,p.name FROM orders o JOIN products p ON p.id=o.product_id WHERE o.user_id=? ORDER BY o.id DESC LIMIT 10", (uid,)).fetchall()
+        rows = con.execute("SELECT o.id,o.price,o.status,o.provider_order_id,p.name FROM orders o JOIN products p ON p.id=o.product_id WHERE o.user_id=? ORDER BY o.id DESC LIMIT 10", (uid,)).fetchall()
     if not rows: body = tr(uid, "orders_empty")
     else:
         body = "\n".join(tr(uid, "order_line", id=r["id"], name=html.escape(r["name"]), price=r["price"], status=tr(uid, r["status"] if r["status"] in ("pending", "processing", "approved", "cancelled") else "pending")) for r in rows)
-    await callback.message.edit_text(body, reply_markup=home_markup(uid)); await callback.answer()
+    buttons = [[btn(f"🔄 تحديث الطلب #{r['id']}", f"ordercheck:{r['id']}")] for r in rows if r["status"] == "processing" and r["provider_order_id"]]
+    buttons.append([btn(tr(uid, "back"), "home")])
+    await callback.message.edit_text(body, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)); await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("ordercheck:"))
+async def provider_order_check(callback: CallbackQuery):
+    uid = callback.from_user.id
+    try: local_id = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer(tr(uid, "invalid"), show_alert=True); return
+    with db() as con:
+        order = con.execute("SELECT o.*,p.provider_id,p.provider_service_json FROM orders o JOIN products p ON p.id=o.product_id WHERE o.id=? AND o.user_id=?", (local_id, uid)).fetchone()
+        provider = con.execute("SELECT * FROM providers WHERE id=?", (order["provider_id"],)).fetchone() if order and order["provider_id"] else None
+    if not order or not provider:
+        await callback.answer("الطلب غير موجود أو لا يحتاج تحديثًا.", show_alert=True); return
+    if not order["provider_order_id"]:
+        await callback.answer("الطلب أُرسل للمزوّد لكن لم يصل تأكيده. لا تكرر الشراء؛ تواصل مع الدعم للتحقق برقم الطلب الداخلي.", show_alert=True); return
+    if order["status"] in ("approved", "cancelled"):
+        await callback.answer("حالة الطلب: " + ("مكتمل" if order["status"] == "approved" else "ملغي"), show_alert=True); return
+    try:
+        remote = await asyncio.to_thread(get_order, provider["api_url"], decrypt_secret(provider["encrypted_token"]), order["provider_order_id"])
+    except Exception as exc:
+        await callback.answer("تعذر جلب الحالة: " + str(exc)[:120], show_alert=True); return
+    status = str(remote.get("status", "processing"))
+    items = (remote.get("delivery") or {}).get("items", []) if isinstance(remote.get("delivery"), dict) else []
+    if status == "delivered":
+        with db() as con:
+            changed = con.execute("UPDATE orders SET status='approved' WHERE id=? AND status='processing'", (local_id,))
+            if changed.rowcount: pay_referral_commission(con, local_id)
+        await callback.message.answer(f"✅ تم تسليم الطلب #{local_id}.")
+        for item in items[:20]:
+            await callback.message.answer(f"<pre>{html.escape(str(item)[:3500])}</pre>")
+    elif status in ("failed", "refunded"):
+        with db() as con:
+            changed = con.execute("UPDATE orders SET status='cancelled' WHERE id=? AND status='processing'", (local_id,))
+            if changed.rowcount: con.execute("UPDATE users SET balance=balance+? WHERE id=?", (order["price"], uid))
+        await callback.message.answer("❌ تعذر تنفيذ الطلب؛ أُعيد المبلغ إلى محفظتك.")
+    else:
+        await callback.message.answer(f"⏳ الطلب ما زال {html.escape(status)} لدى المزود.")
+    await callback.answer()
 
 
 @dp.callback_query(F.data == "profile")
@@ -1094,10 +1186,17 @@ async def admin_commands(message: Message):
     await handle_admin_command(message)
 
 
-async def submit_provider_order(message: Message, bot: Bot, user, product, order_fields=None):
+async def submit_provider_order(message: Message, bot: Bot, user, product, order_fields=None, quote=None):
     uid = user["id"]
     order_fields = order_fields or {}
     quantity, cost = provider_quantity_and_cost(product, order_fields)
+    try: service = json.loads(product["provider_service_json"] or "{}")
+    except (TypeError, json.JSONDecodeError): service = {}
+    pandora = service.get("api_provider") == "pandora"
+    if pandora:
+        if not quote:
+            await message.answer("تعذر تأكيد سعر المزود. افتح المنتج مجددًا وحاول مرة أخرى."); return
+        cost = round(float(quote["total_amount"]) * (1 + markup_percent() / 100), 2)
     link = next((str(order_fields[key]) for key in ("link", "url", "target") if order_fields.get(key) is not None), "")
     now = datetime.now(timezone.utc).isoformat()
     with db() as con:
@@ -1111,14 +1210,46 @@ async def submit_provider_order(message: Message, bot: Bot, user, product, order
         provider = con.execute("SELECT * FROM providers WHERE id=?", (product["provider_id"],)).fetchone()
     try:
         token = decrypt_secret(provider["encrypted_token"])
-        remote_id = await asyncio.to_thread(submit_order, provider["api_url"], token, product["remote_service_id"], order_fields)
-        with db() as con:
-            con.execute("UPDATE orders SET status='processing',provider_order_id=? WHERE id=?", (remote_id, order_id))
-            pay_referral_commission(con, order_id)
-        await message.answer(tr(uid, "service_order_ok", id=order_id, remote_id=html.escape(remote_id)), reply_markup=home_markup(uid))
+        result = await asyncio.to_thread(submit_order, provider["api_url"], token, product["remote_service_id"], order_fields, quote, order_id)
+        if isinstance(result, dict):
+            remote_id = str(result.get("id") or "")
+            provider_status = str(result.get("status") or "processing")
+            delivery = result.get("delivery") or {}
+            items = delivery.get("items", []) if isinstance(delivery, dict) else []
+            if provider_status == "delivered": local_status = "approved"
+            elif provider_status in ("failed", "refunded"): local_status = "cancelled"
+            else: local_status = "processing"
+            with db() as con:
+                con.execute("UPDATE orders SET status=?,provider_order_id=? WHERE id=?", (local_status, remote_id, order_id))
+                if provider_status == "delivered": pay_referral_commission(con, order_id)
+                elif provider_status in ("failed", "refunded"):
+                    con.execute("UPDATE users SET balance=balance+? WHERE id=?", (cost, uid))
+            if provider_status == "delivered":
+                await message.answer(f"✅ تم تسليم الطلب #{order_id}.", reply_markup=home_markup(uid))
+                for item in items[:20]:
+                    await message.answer(f"<pre>{html.escape(str(item)[:3500])}</pre>")
+            elif provider_status in ("failed", "refunded"):
+                await message.answer(f"تعذر تنفيذ طلب المزود #{order_id} وأُعيد المبلغ إلى محفظتك.", reply_markup=home_markup(uid))
+            else:
+                kb = InlineKeyboardMarkup(inline_keyboard=[[btn("🔄 تحديث حالة الطلب", f"ordercheck:{order_id}")], [btn(tr(uid, "home"), "home")]])
+                await message.answer(f"⏳ طلبك #{order_id} قيد التنفيذ لدى المزود. رقم الطلب لديه: <code>{html.escape(remote_id)}</code>.", reply_markup=kb)
+        else:
+            remote_id = str(result)
+            with db() as con:
+                con.execute("UPDATE orders SET status='processing',provider_order_id=? WHERE id=?", (remote_id, order_id))
+                pay_referral_commission(con, order_id)
+            await message.answer(tr(uid, "service_order_ok", id=order_id, remote_id=html.escape(remote_id)), reply_markup=home_markup(uid))
         for admin in ADMIN_IDS:
             try: await bot.send_message(admin, f"Provider order #{order_id} accepted · user {uid} · remote ID {html.escape(remote_id)} · ${cost:.2f}")
             except Exception: logging.exception("Could not notify admin %s", admin)
+    except AmbiguousOrderError as exc:
+        logging.warning("Provider order result is ambiguous for local order %s: %s", order_id, exc)
+        with db() as con:
+            con.execute("UPDATE orders SET status='processing' WHERE id=?", (order_id,))
+        for admin in ADMIN_IDS:
+            try: await bot.send_message(admin, f"⚠️ Provider response is pending for local order #{order_id} · user {uid}. Check provider using client reference qahtan-{order_id} before any refund or retry.")
+            except Exception: logging.exception("Could not notify admin %s", admin)
+        await message.answer(f"⏳ تعذّر تأكيد ردّ المزود لطلبك #{order_id}. سجّلنا الطلب للمراجعة؛ لا تكرر الشراء حتى نتأكد من حالته.", reply_markup=home_markup(uid))
     except Exception as exc:
         logging.exception("Provider order failed")
         with db() as con:
@@ -1299,6 +1430,16 @@ async def incoming_text(message: Message, bot: Bot):
             if p["max_quantity"] is not None and quantity > p["max_quantity"]:
                 await message.answer(tr(uid, "service_quantity_bad", min=p["min_quantity"] or "…", max=p["max_quantity"])); return
         options = field.get("options") or []
+        if field.get("type") == "targets":
+            targets = [part.strip() for part in text.replace(",", "\n").splitlines() if part.strip()]
+            try: expected = int(values.get("quantity", 1))
+            except (TypeError, ValueError): expected = 1
+            if len(targets) != expected:
+                await message.answer(f"أرسل {expected} هدفًا بالضبط، هدفًا واحدًا في كل سطر."); return
+            values[key] = targets
+            index += 1
+            state["values"] = values; state["index"] = index
+            await show_provider_checkout(message, user, p, values); return
         if options and text not in options:
             await message.answer(tr(uid, "service_field_ask", label=html.escape(field["label"] + " · " + " / ".join(options)))); return
         values[key] = text
