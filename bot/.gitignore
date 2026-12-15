@@ -1,0 +1,4 @@
+.env
+.provider_key
+store.sqlite3
+__pycache__/
